@@ -38,6 +38,7 @@
   <span id="page-indicator">– / –</span>
   <button id="btn-next" class="icon-btn" aria-label="下一页">›</button>
   <span class="spacer"></span>
+  <button id="btn-viewmode" class="btn small" title="切换到上下滚动">上下</button>
   <button id="btn-zoom-out" class="icon-btn" aria-label="缩小">−</button>
   <span id="zoom-label">100%</span>
   <button id="btn-zoom-in" class="icon-btn" aria-label="放大">＋</button>
@@ -56,14 +57,7 @@
     </div>
   </section>
 
-  <div id="stage" class="hidden">
-    <div id="page-box">
-      <canvas id="pdf-canvas"></canvas>
-      <canvas id="ink-canvas"></canvas>
-      <div id="ann-layer"></div>
-      <div id="eraser-cursor" class="hidden"></div>
-    </div>
-  </div>
+  <div id="stage" class="hidden"></div>
   <div id="loading" class="hidden">正在打开…</div>
 </main>
 

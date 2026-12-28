@@ -24,19 +24,23 @@ var state = {
   fileName: 'document.pdf',
   history: [],
   selectedAnn: -1,
+  selectedPage: -1,  // 选中文字/签名所在页（上下模式每页各有批注层）
+  viewMode: (function () {
+    try { return localStorage.getItem('pdf-editor-viewmode') === 'vertical' ? 'vertical' : 'single'; }
+    catch (e) { return 'single'; }
+  })(),
   displayAspect: 0.707 // 当前页显示宽/高，渲染时更新
 };
 var docSeq = 0;
-var renderToken = 0;
 
 function $(id) { return document.getElementById(id); }
 var els = {};
 ['btn-open','btn-pages','btn-export','btn-open-empty','file-input','merge-input','btn-home','btn-scan','btn-scan-empty','scan-input',
  'scan-modal','scan-preview','scan-count','btn-scan-rotate','btn-scan-retake','btn-scan-more','btn-scan-cancel','btn-scan-done',
- 'empty','stage','page-box','pdf-canvas','ink-canvas','ann-layer','loading',
+ 'empty','stage','loading','btn-viewmode',
  'docbar','filename','btn-prev','btn-next','page-indicator',
  'btn-zoom-in','btn-zoom-out','zoom-label','toolbar','tool-options',
- 'color-row','width-range','width-label','size-preview','eraser-cursor','toast','ios-hint','ios-hint-close',
+ 'color-row','width-range','width-label','size-preview','toast','ios-hint','ios-hint-close',
  'pages-modal','thumb-grid','btn-merge','btn-extract',
  'merge-modal','merge-list','merge-count','btn-merge-all','btn-merge-none','btn-merge-cancel','btn-merge-confirm',
  'text-modal','text-input','text-colors','text-size','btn-text-confirm',
@@ -60,7 +64,8 @@ function setLoading(on, text) {
 function pushHistory() {
   state.history.push(JSON.stringify(state.pages));
   if (state.history.length > 30) state.history.shift();
-  updateUndoBtn();
+  document.body.dataset.tool = state.tool;
+updateUndoBtn();
 }
 function updateUndoBtn() { els['tool-undo'].disabled = state.history.length === 0; }
 els['tool-undo'].addEventListener('click', function () {
@@ -68,8 +73,9 @@ els['tool-undo'].addEventListener('click', function () {
   state.pages = JSON.parse(state.history.pop());
   if (state.current >= state.pages.length) state.current = Math.max(0, state.pages.length - 1);
   state.selectedAnn = -1;
+  state.selectedPage = -1;
   updateUndoBtn();
-  renderPage();
+  renderPage('scroll');
   toast('已撤销');
 });
 
@@ -106,6 +112,7 @@ async function openMain(file) {
     state.zoom = 1;
     state.history = [];
     state.selectedAnn = -1;
+    state.selectedPage = -1;
     state.fileName = file.name || 'document.pdf';
     els['empty'].classList.add('hidden');
     els['stage'].classList.remove('hidden');
@@ -116,7 +123,7 @@ async function openMain(file) {
     els['btn-pages'].disabled = false;
     els['btn-export'].disabled = false;
     updateUndoBtn();
-    await renderPage();
+    await renderPage('top');
     toast('已打开，共 ' + pages.length + ' 页');
   } catch (err) {
     toast(friendlyError(err), 4500);
@@ -207,7 +214,7 @@ async function mergePdfFiles(files) {
     pushHistory();
     state.pages = state.pages.concat(newPages);
     buildThumbs();
-    renderPage();
+    renderPage('scroll');
   }
   if (failed.length) {
     toast('已合并 ' + okFiles + ' 个文件（' + addedPages + ' 页）；' + failed.length + ' 个失败：' + failed[0], 6000);
@@ -253,6 +260,12 @@ function goHome() {
   state.current = 0;
   state.history = [];
   state.selectedAnn = -1;
+  state.selectedPage = -1;
+  buildToken++;
+  if (pageObserver) { pageObserver.disconnect(); pageObserver = null; }
+  pageViews = [];
+  els['stage'].innerHTML = '';
+  els['stage-wrap'].scrollTop = 0;
   els['empty'].classList.remove('hidden');
   els['stage'].classList.add('hidden');
   els['docbar'].classList.add('hidden');
@@ -420,58 +433,204 @@ els['btn-scan-done'].addEventListener('click', async function () {
   }
 });
 
-/* ---------- 渲染当前页 ---------- */
+/* ---------- 渲染：单页 / 上下滚动 ----------
+   两种模式共用同一套页盒子：每页一个 .page-box（data-idx 为页序），
+   内含自己的 pdf/ink canvas、批注层和橡皮光标。
+   单页模式只建当前页一个盒子；上下模式所有页竖排，懒渲染。 */
 function currentPage() { return state.pages[state.current]; }
 
-async function renderPage() {
-  if (!state.pages.length) return;
-  var token = ++renderToken;
-  var spec = currentPage();
-  var src = state.sources[spec.docId];
-  var page = await src.pdfjs.getPage(spec.pageIndex + 1);
-  if (token !== renderToken) return;
-  var rotation = ((page.rotate + spec.rotation) % 360 + 360) % 360;
-  var base = page.getViewport({ scale: 1, rotation: rotation });
-  state.displayAspect = base.width / base.height;
+var pageViews = [];      // 当前 DOM 里的页盒子：{idx, el, pdf, ink, annLayer, cursor, placeholder, aspect, rendered, rendering}
+var pageObserver = null; // 上下模式懒渲染观察器
+var buildToken = 0;      // 重建代次，作废过期的异步构建
 
-  var wrapW = els['stage-wrap'].clientWidth - 16;
-  var cssW = Math.min(wrapW, 760) * state.zoom;
-  var cssH = cssW / state.displayAspect;
-  var dpr = Math.min(window.devicePixelRatio || 1, 2);
-  var scale = cssW / base.width;
-  if (cssW * dpr > 3200) { dpr = 3200 / cssW; }
-  var viewport = page.getViewport({ scale: scale * dpr, rotation: rotation });
-
-  var box = els['page-box'];
-  box.style.width = cssW + 'px';
-  box.style.height = cssH + 'px';
-  var canvas = els['pdf-canvas'];
-  canvas.width = Math.floor(viewport.width);
-  canvas.height = Math.floor(viewport.height);
-  canvas.style.width = cssW + 'px';
-  canvas.style.height = cssH + 'px';
-  await page.render({ canvasContext: canvas.getContext('2d'), viewport: viewport }).promise;
-  if (token !== renderToken) return;
-
-  var ink = els['ink-canvas'];
-  ink.width = Math.round(cssW * dpr);
-  ink.height = Math.round(cssH * dpr);
-  ink.style.width = cssW + 'px';
-  ink.style.height = cssH + 'px';
-  drawInk();
-  buildAnnLayer();
-
-  els['page-indicator'].textContent = (state.current + 1) + ' / ' + state.pages.length;
-  els['zoom-label'].textContent = Math.round(state.zoom * 100) + '%';
-  els['btn-prev'].disabled = state.current === 0;
-  els['btn-next'].disabled = state.current === state.pages.length - 1;
+function isVertical() { return state.viewMode === 'vertical'; }
+function viewForIdx(idx) {
+  for (var i = 0; i < pageViews.length; i++) if (pageViews[i].idx === idx) return pageViews[i];
+  return null;
 }
 
-function drawInk(previewStroke) {
-  var ink = els['ink-canvas'];
+function updateDocbar() {
+  els['page-indicator'].textContent = state.pages.length
+    ? (state.current + 1) + ' / ' + state.pages.length : '– / –';
+  els['zoom-label'].textContent = Math.round(state.zoom * 100) + '%';
+  els['btn-prev'].disabled = state.current === 0;
+  els['btn-next'].disabled = state.current >= state.pages.length - 1;
+  // 按钮文字是“点它会切到哪种模式”
+  els['btn-viewmode'].textContent = isVertical() ? '单页' : '上下';
+  els['btn-viewmode'].title = isVertical() ? '切换到单页翻页' : '切换到上下滚动';
+}
+
+els['btn-viewmode'].addEventListener('click', function () {
+  state.viewMode = isVertical() ? 'single' : 'vertical';
+  try { localStorage.setItem('pdf-editor-viewmode', state.viewMode); } catch (e) {}
+  renderPage('current');
+  toast(isVertical() ? '上下滚动：滑动连续看' : '单页模式');
+});
+
+function makePageBox(idx) {
+  var el = document.createElement('div');
+  el.className = 'page-box';
+  el.dataset.idx = idx;
+  var pdf = document.createElement('canvas'); pdf.className = 'pdf-canvas';
+  var ink = document.createElement('canvas'); ink.className = 'ink-canvas';
+  var annLayer = document.createElement('div'); annLayer.className = 'ann-layer';
+  var placeholder = document.createElement('div');
+  placeholder.className = 'page-placeholder';
+  placeholder.textContent = '第 ' + (idx + 1) + ' 页';
+  var cursor = document.createElement('div'); cursor.className = 'eraser-cursor hidden';
+  el.appendChild(pdf); el.appendChild(ink); el.appendChild(annLayer);
+  el.appendChild(placeholder); el.appendChild(cursor);
+  var view = {
+    idx: idx, el: el, pdf: pdf, ink: ink, annLayer: annLayer,
+    cursor: cursor, placeholder: placeholder,
+    aspect: 0.707, rendered: false, rendering: false
+  };
+  el.addEventListener('pointerdown', function (e) { onPagePointerDown(e, view); });
+  el.addEventListener('pointermove', function (e) { onPagePointerMove(e, view); });
+  el.addEventListener('pointerup', endDrag);
+  el.addEventListener('pointercancel', endDrag);
+  return view;
+}
+
+// 按实际宽高比给盒子占位，避免懒渲染时页面跳动
+function sizePageBox(view, aspect) {
+  view.aspect = aspect;
+  if (view.idx === state.current) state.displayAspect = aspect;
+  var wrapW = els['stage-wrap'].clientWidth - 16;
+  var cssW = Math.min(wrapW, 760) * state.zoom;
+  var cssH = cssW / aspect;
+  view.cssW = cssW; view.cssH = cssH;
+  view.el.style.width = cssW + 'px';
+  view.el.style.height = cssH + 'px';
+  view.pdf.style.width = cssW + 'px';
+  view.pdf.style.height = cssH + 'px';
+  var dpr = Math.min(window.devicePixelRatio || 1, 2);
+  if (cssW * dpr > 3200) dpr = 3200 / cssW;
+  view.dpr = dpr;
+  view.ink.width = Math.round(cssW * dpr);
+  view.ink.height = Math.round(cssH * dpr);
+  view.ink.style.width = cssW + 'px';
+  view.ink.style.height = cssH + 'px';
+}
+
+async function pageAspect(spec) {
+  if (spec._aspect) return spec._aspect;
+  var page = await state.sources[spec.docId].pdfjs.getPage(spec.pageIndex + 1);
+  var rotation = ((page.rotate + spec.rotation) % 360 + 360) % 360;
+  var vp = page.getViewport({ scale: 1, rotation: rotation });
+  spec._aspect = vp.width / vp.height;
+  return spec._aspect;
+}
+
+async function renderView(view) {
+  if (view.rendered || view.rendering) return;
+  var spec = state.pages[view.idx];
+  if (!spec) return;
+  view.rendering = true;
+  try {
+    var page = await state.sources[spec.docId].pdfjs.getPage(spec.pageIndex + 1);
+    var rotation = ((page.rotate + spec.rotation) % 360 + 360) % 360;
+    var base = page.getViewport({ scale: 1, rotation: rotation });
+    spec._aspect = base.width / base.height;
+    sizePageBox(view, spec._aspect);
+    var scale = view.cssW / base.width;
+    var viewport = page.getViewport({ scale: scale * view.dpr, rotation: rotation });
+    view.pdf.width = Math.floor(viewport.width);
+    view.pdf.height = Math.floor(viewport.height);
+    await page.render({ canvasContext: view.pdf.getContext('2d'), viewport: viewport }).promise;
+    view.rendered = true;
+    view.placeholder.classList.add('hidden');
+    drawInk(view);
+    buildAnnLayer(view);
+  } catch (err) {
+    // 渲染失败不阻塞，滚回来时观察器会再试
+  } finally {
+    view.rendering = false;
+  }
+}
+
+function scrollToPage(idx, smooth) {
+  var view = viewForIdx(idx);
+  if (!view) return;
+  els['stage-wrap'].scrollTo({
+    top: Math.max(0, view.el.offsetTop - 10),
+    behavior: smooth ? 'smooth' : 'auto'
+  });
+}
+
+function gotoPage(idx) {
+  if (idx < 0 || idx >= state.pages.length) return;
+  state.current = idx;
+  state.selectedAnn = -1;
+  state.selectedPage = -1;
+  updateDocbar();
+  if (isVertical()) {
+    var view = viewForIdx(idx);
+    if (view) { renderView(view); scrollToPage(idx, true); buildAnnLayer(); }
+    else renderPage('current');
+  } else {
+    renderPage();
+  }
+}
+
+// anchor: 'top' 回顶部（打开新文档）/ 'current' 定位到当前页 / 'scroll' 保持滚动位置
+async function renderPage(anchor) {
+  if (!state.pages.length) return;
+  if (state.current >= state.pages.length) state.current = state.pages.length - 1;
+  if (state.current < 0) state.current = 0;
+  updateDocbar();
+  var token = ++buildToken;
+  var savedScroll = els['stage-wrap'].scrollTop;
+  if (pageObserver) { pageObserver.disconnect(); pageObserver = null; }
+  els['stage'].innerHTML = '';
+  pageViews = [];
+
+  if (!isVertical()) {
+    var view = makePageBox(state.current);
+    pageViews = [view];
+    els['stage'].appendChild(view.el);
+    els['stage-wrap'].scrollTop = anchor === 'top' ? 0 : savedScroll;
+    await renderView(view);
+    return;
+  }
+
+  // 上下模式：先拿齐每页宽高比再建盒子占位，滚动位置才稳
+  var aspects = await Promise.all(state.pages.map(function (spec) {
+    return pageAspect(spec).catch(function () { return 0.707; });
+  }));
+  if (token !== buildToken) return; // 构建期间又重建了，作废这一轮
+  pageObserver = new IntersectionObserver(function (entries) {
+    entries.forEach(function (en) {
+      if (en.isIntersecting) {
+        var v = viewForIdx(+en.target.dataset.idx);
+        if (v) renderView(v);
+      }
+    });
+  }, { root: els['stage-wrap'], rootMargin: '700px 0px' });
+  state.pages.forEach(function (spec, idx) {
+    var v = makePageBox(idx);
+    sizePageBox(v, aspects[idx]);
+    pageViews.push(v);
+    els['stage'].appendChild(v.el);
+    drawInk(v);        // 批注先画出来，PDF 内容懒渲染跟上
+    buildAnnLayer(v);
+    pageObserver.observe(v.el);
+  });
+  if (anchor === 'top') els['stage-wrap'].scrollTop = 0;
+  else if (anchor === 'scroll') els['stage-wrap'].scrollTop = savedScroll;
+  else scrollToPage(state.current, false);
+  var cur = viewForIdx(state.current);
+  if (cur) renderView(cur);
+  updateDocbar();
+}
+
+function drawInk(view, previewStroke) {
+  if (!view) view = viewForIdx(state.current);
+  if (!view) return;
+  var ink = view.ink;
   var ctx = ink.getContext('2d');
   ctx.clearRect(0, 0, ink.width, ink.height);
-  var spec = currentPage();
+  var spec = state.pages[view.idx];
   if (!spec) return;
   var strokes = spec.annotations.filter(function (a) { return a.type === 'stroke'; });
   if (previewStroke) strokes = strokes.concat([previewStroke]);
@@ -498,15 +657,18 @@ function drawInk(previewStroke) {
   ctx.globalAlpha = 1;
 }
 
-function buildAnnLayer() {
-  var layer = els['ann-layer'];
+// 不传 view 时重建所有页的批注层（切换工具/清除选中时用）
+function buildAnnLayer(view) {
+  if (!view) { pageViews.forEach(buildAnnLayer); return; }
+  var layer = view.annLayer;
   layer.innerHTML = '';
-  var spec = currentPage();
+  var spec = state.pages[view.idx];
   if (!spec) return;
   spec.annotations.forEach(function (ann, idx) {
     if (ann.type !== 'image') return;
     var div = document.createElement('div');
-    div.className = 'ann-img' + (idx === state.selectedAnn ? ' selected' : '');
+    var selected = idx === state.selectedAnn && view.idx === state.selectedPage;
+    div.className = 'ann-img' + (selected ? ' selected' : '');
     div.style.left = (ann.u * 100) + '%';
     div.style.top = (ann.v * 100) + '%';
     div.style.width = (ann.wFrac * 100) + '%';
@@ -524,27 +686,51 @@ function buildAnnLayer() {
   });
 }
 
-els['btn-prev'].addEventListener('click', function () {
-  if (state.current > 0) { state.current--; state.selectedAnn = -1; renderPage(); }
-});
-els['btn-next'].addEventListener('click', function () {
-  if (state.current < state.pages.length - 1) { state.current++; state.selectedAnn = -1; renderPage(); }
-});
+els['btn-prev'].addEventListener('click', function () { gotoPage(state.current - 1); });
+els['btn-next'].addEventListener('click', function () { gotoPage(state.current + 1); });
 els['btn-zoom-in'].addEventListener('click', function () {
-  state.zoom = Math.min(3, +(state.zoom + 0.25).toFixed(2)); renderPage();
+  state.zoom = Math.min(3, +(state.zoom + 0.25).toFixed(2)); renderPage('current');
 });
 els['btn-zoom-out'].addEventListener('click', function () {
-  state.zoom = Math.max(0.5, +(state.zoom - 0.25).toFixed(2)); renderPage();
+  state.zoom = Math.max(0.5, +(state.zoom - 0.25).toFixed(2)); renderPage('current');
 });
 var resizeTimer = null;
+var lastStageW = 0;
 window.addEventListener('resize', function () {
+  // 手机地址栏伸缩只改高度，不重建，免得上下滚动被打断
+  if (Math.abs(els['stage-wrap'].clientWidth - lastStageW) < 2) return;
   clearTimeout(resizeTimer);
-  resizeTimer = setTimeout(function () { if (state.pages.length) renderPage(); }, 250);
+  resizeTimer = setTimeout(function () {
+    lastStageW = els['stage-wrap'].clientWidth;
+    if (state.pages.length) renderPage('current');
+  }, 250);
 });
+
+// 上下模式：页码指示跟随滚动（当前最靠上的可见页）
+var scrollTicking = false;
+els['stage-wrap'].addEventListener('scroll', function () {
+  if (!isVertical() || !pageViews.length || scrollTicking) return;
+  scrollTicking = true;
+  requestAnimationFrame(function () {
+    scrollTicking = false;
+    var threshold = els['stage-wrap'].scrollTop + 80;
+    var idx = 0;
+    pageViews.forEach(function (v) { if (v.el.offsetTop <= threshold) idx = v.idx; });
+    if (idx !== state.current) {
+      state.current = idx;
+      var v = viewForIdx(idx);
+      if (v) state.displayAspect = v.aspect;
+    }
+    updateDocbar();
+  });
+}, { passive: true });
+
+updateDocbar();
 
 /* ---------- 工具栏 ---------- */
 function setTool(tool) {
   state.tool = tool;
+  document.body.dataset.tool = tool;
   document.querySelectorAll('#toolbar .tool[data-tool]').forEach(function (b) {
     b.classList.toggle('active', b.dataset.tool === tool);
   });
@@ -554,9 +740,9 @@ function setTool(tool) {
   els['width-label'].textContent = tool === 'eraser' ? '橡皮大小' : '粗细';
   els['width-range'].value = tool === 'eraser' ? state.eraserLevel : state.widthLevel;
   updateSizePreview();
-  if (tool !== 'eraser') els['eraser-cursor'].classList.add('hidden');
+  if (tool !== 'eraser') pageViews.forEach(function (v) { v.cursor.classList.add('hidden'); });
   if (tool === 'pen' || tool === 'highlight') buildColorRow();
-  if (tool !== 'select') { state.selectedAnn = -1; buildAnnLayer(); }
+  if (tool !== 'select') { state.selectedAnn = -1; state.selectedPage = -1; buildAnnLayer(); }
 }
 document.querySelectorAll('#toolbar .tool[data-tool]').forEach(function (b) {
   b.addEventListener('click', function () { setTool(b.dataset.tool); });
@@ -610,12 +796,12 @@ function updateSizePreview() {
 }
 // 橡皮半径（以页面高度为单位）：1 档很细，10 档很粗
 function eraserRadius() { return 0.006 * state.eraserLevel; }
-function showEraserCursor(u, v) {
+function showEraserCursor(view, u, v) {
   var r = eraserRadius();
-  var cur = els['eraser-cursor'];
+  var cur = view.cursor;
   cur.style.left = (u * 100) + '%';
   cur.style.top = (v * 100) + '%';
-  cur.style.width = (2 * r / state.displayAspect * 100) + '%';
+  cur.style.width = (2 * r / view.aspect * 100) + '%';
   cur.style.height = (2 * r * 100) + '%';
   cur.classList.remove('hidden');
 }
@@ -624,11 +810,12 @@ function strokeWidthFrac() {
   return base * state.widthLevel;
 }
 
-/* ---------- 页面上的指针操作 ---------- */
-var drag = null; // {mode:'draw'|'move'|'resize', ...}
+/* ---------- 页面上的指针操作 ----------
+   每个页盒子各绑一套，批注作用在手指所在的那一页（view.idx）。 */
+var drag = null; // {mode:'draw'|'erase'|'move'|'resize', view, pageIdx, ...}
 
-function eventUV(e) {
-  var rect = els['page-box'].getBoundingClientRect();
+function eventUV(e, box) {
+  var rect = box.getBoundingClientRect();
   return {
     u: Math.min(1, Math.max(0, (e.clientX - rect.left) / rect.width)),
     v: Math.min(1, Math.max(0, (e.clientY - rect.top) / rect.height)),
@@ -636,16 +823,19 @@ function eventUV(e) {
   };
 }
 
-els['page-box'].addEventListener('pointerdown', function (e) {
-  if (!state.pages.length) return;
-  var spec = currentPage();
-  var pos = eventUV(e);
+function onPagePointerDown(e, view) {
+  if (!state.pages.length || drag) return;
+  var spec = state.pages[view.idx];
+  if (!spec) return;
+  var pos = eventUV(e, view.el);
   var annEl = e.target.closest ? e.target.closest('.ann-img') : null;
 
   if (state.tool === 'pen' || state.tool === 'highlight') {
+    state.current = view.idx;
+    updateDocbar();
     pushHistory();
     drag = {
-      mode: 'draw',
+      mode: 'draw', view: view, pageIdx: view.idx,
       stroke: {
         type: 'stroke', tool: state.tool,
         color: state.tool === 'highlight' ? state.hlColor : state.penColor,
@@ -653,31 +843,34 @@ els['page-box'].addEventListener('pointerdown', function (e) {
         points: [[pos.u, pos.v]]
       }
     };
-    drawInk(drag.stroke);
-    els['page-box'].setPointerCapture(e.pointerId);
+    drawInk(view, drag.stroke);
+    view.el.setPointerCapture(e.pointerId);
     e.preventDefault();
     return;
   }
 
   if (state.tool === 'eraser') {
+    state.current = view.idx;
+    updateDocbar();
     // 点在文字/签名上：整块删除（图片没法局部擦）；其余地方像笔一样拖着擦
     if (annEl) {
       pushHistory();
       spec.annotations.splice(+annEl.dataset.idx, 1);
-      buildAnnLayer();
+      if (state.selectedPage === view.idx) { state.selectedAnn = -1; state.selectedPage = -1; }
+      buildAnnLayer(view);
       toast('已删除');
       e.preventDefault();
       return;
     }
-    drag = { mode: 'erase', lastU: pos.u, lastV: pos.v, erased: false };
-    showEraserCursor(pos.u, pos.v);
-    eraseSegment(pos.u, pos.v, pos.u, pos.v);
-    els['page-box'].setPointerCapture(e.pointerId);
+    drag = { mode: 'erase', view: view, pageIdx: view.idx, lastU: pos.u, lastV: pos.v, erased: false };
+    showEraserCursor(view, pos.u, pos.v);
+    eraseSegment(view, pos.u, pos.v, pos.u, pos.v);
+    view.el.setPointerCapture(e.pointerId);
     e.preventDefault();
     return;
   }
 
-  // select 模式
+  // select 模式：点中文字/签名才接管拖动，其余滑动交给滚动
   if (annEl) {
     var idx = +annEl.dataset.idx;
     var act = e.target.dataset ? e.target.dataset.act : null;
@@ -685,87 +878,94 @@ els['page-box'].addEventListener('pointerdown', function (e) {
       pushHistory();
       spec.annotations.splice(idx, 1);
       state.selectedAnn = -1;
-      buildAnnLayer();
+      state.selectedPage = -1;
+      buildAnnLayer(view);
       toast('已删除');
       return;
     }
+    state.current = view.idx;
     state.selectedAnn = idx;
+    state.selectedPage = view.idx;
+    updateDocbar();
     buildAnnLayer();
     var ann = spec.annotations[idx];
     pushHistory();
     drag = {
       mode: act === 'resize' ? 'resize' : 'move',
+      view: view, pageIdx: view.idx,
       idx: idx, startU: pos.u, startV: pos.v,
       orig: { u: ann.u, v: ann.v, wFrac: ann.wFrac, hFrac: ann.hFrac },
       moved: false
     };
-    els['page-box'].setPointerCapture(e.pointerId);
+    view.el.setPointerCapture(e.pointerId);
     e.preventDefault();
   } else if (state.selectedAnn !== -1) {
     state.selectedAnn = -1;
+    state.selectedPage = -1;
     buildAnnLayer();
   }
-});
+}
 
-els['page-box'].addEventListener('pointermove', function (e) {
-  if (!drag) return;
-  var pos = eventUV(e);
-  var spec = currentPage();
+function onPagePointerMove(e, view) {
+  if (!drag || drag.view !== view) return;
+  var pos = eventUV(e, view.el);
+  var spec = state.pages[drag.pageIdx];
+  if (!spec) return;
   if (drag.mode === 'erase') {
-    showEraserCursor(pos.u, pos.v);
-    eraseSegment(drag.lastU, drag.lastV, pos.u, pos.v);
+    showEraserCursor(view, pos.u, pos.v);
+    eraseSegment(view, drag.lastU, drag.lastV, pos.u, pos.v);
     drag.lastU = pos.u; drag.lastV = pos.v;
   } else if (drag.mode === 'draw') {
     var pts = drag.stroke.points;
     var last = pts[pts.length - 1];
     if (Math.hypot(pos.u - last[0], pos.v - last[1]) > 0.0015) {
       pts.push([pos.u, pos.v]);
-      drawInk(drag.stroke);
+      drawInk(view, drag.stroke);
     }
   } else if (drag.mode === 'move') {
     var ann = spec.annotations[drag.idx];
     ann.u = Math.min(1 - ann.wFrac, Math.max(0, drag.orig.u + pos.u - drag.startU));
     ann.v = Math.min(1 - ann.hFrac, Math.max(0, drag.orig.v + pos.v - drag.startV));
     drag.moved = true;
-    buildAnnLayer();
+    buildAnnLayer(view);
   } else if (drag.mode === 'resize') {
     var ann2 = spec.annotations[drag.idx];
     var newW = Math.min(1 - ann2.u, Math.max(0.05, drag.orig.wFrac + pos.u - drag.startU));
-    ann2.hFrac = newW * state.displayAspect * ann2.imgAspect;
+    ann2.hFrac = newW * view.aspect * ann2.imgAspect;
     ann2.wFrac = newW;
     drag.moved = true;
-    buildAnnLayer();
+    buildAnnLayer(view);
   }
   e.preventDefault();
-});
+}
 
 function endDrag() {
   if (!drag) return;
   if (drag.mode === 'draw') {
-    currentPage().annotations.push(drag.stroke);
-    drawInk();
+    var spec = state.pages[drag.pageIdx];
+    if (spec) spec.annotations.push(drag.stroke);
+    drawInk(drag.view);
   } else if (drag.mode === 'erase') {
-    els['eraser-cursor'].classList.add('hidden');
+    drag.view.cursor.classList.add('hidden');
   } else if (!drag.moved) {
     state.history.pop(); // 只是点选，没有真的移动，撤掉刚压入的历史
     updateUndoBtn();
   }
   drag = null;
 }
-els['page-box'].addEventListener('pointerup', endDrag);
-els['page-box'].addEventListener('pointercancel', endDrag);
 
 // 沿拖动轨迹擦除：只去掉橡皮碰到的那一段，笔画会被擦断成几段保留下来
-function eraseSegment(u1, v1, u2, v2) {
-  var spec = currentPage();
+function eraseSegment(view, u1, v1, u2, v2) {
+  var spec = state.pages[view.idx];
+  if (!spec) return;
   var r = eraserRadius();
   var changed = false;
   var next = [];
   spec.annotations.forEach(function (ann) {
     if (ann.type !== 'stroke') { next.push(ann); return; }
     // 半个笔画宽度也算碰到，擦起来更跟手
-    var hitR = r + (ann.widthFrac * state.displayAspect) / 2;
-    var res = PdfCore.eraseStrokePoints(ann.points, [u1, v1], [u2, v2], hitR, state.displayAspect);
+    var hitR = r + (ann.widthFrac * view.aspect) / 2;
+    var res = PdfCore.eraseStrokePoints(ann.points, [u1, v1], [u2, v2], hitR, view.aspect);
     if (!res.erased) { next.push(ann); return; }
     changed = true;
     res.runs.forEach(function (run) {
@@ -778,7 +978,7 @@ function eraseSegment(u1, v1, u2, v2) {
       drag.erased = true;
     }
     spec.annotations = next;
-    drawInk();
+    drawInk(view);
   }
 }
 
@@ -837,7 +1037,9 @@ els['btn-text-confirm'].addEventListener('click', function () {
 });
 
 function addImageAnn(kind, dataUrl, imgAspect, wFrac) {
-  var hFrac = wFrac * state.displayAspect * imgAspect;
+  var view = viewForIdx(state.current);
+  var aspect = view ? view.aspect : state.displayAspect;
+  var hFrac = wFrac * aspect * imgAspect;
   pushHistory();
   var ann = {
     type: 'image', kind: kind, dataUrl: dataUrl, imgAspect: imgAspect,
@@ -846,6 +1048,7 @@ function addImageAnn(kind, dataUrl, imgAspect, wFrac) {
   };
   currentPage().annotations.push(ann);
   state.selectedAnn = currentPage().annotations.length - 1;
+  state.selectedPage = state.current;
   setTool('select');
   buildAnnLayer();
   toast(kind === 'signature' ? '签名已放好，拖动调整位置' : '文字已放好，拖动调整位置');
@@ -948,10 +1151,8 @@ async function buildThumbs() {
         '</div>';
       wrap.querySelector('.check').addEventListener('click', function (e) { e.stopPropagation(); });
       wrap.querySelector('.thumb-box').addEventListener('click', function () {
-        state.current = idx;
-        state.selectedAnn = -1;
         els['pages-modal'].classList.add('hidden');
-        renderPage();
+        gotoPage(idx);
       });
       wrap.querySelectorAll('.thumb-btns button').forEach(function (b) {
         b.addEventListener('click', function () { thumbAction(idx, b.dataset.act); });
@@ -1013,11 +1214,13 @@ async function thumbAction(idx, act) {
     pushHistory();
     rotateAnnotations(spec, vp.width / vp.height);
     spec.rotation = (spec.rotation + 90) % 360;
+    delete spec._aspect;
     toast('已旋转 90°');
   }
   state.selectedAnn = -1;
+  state.selectedPage = -1;
   buildThumbs();
-  renderPage();
+  renderPage('current');
 }
 
 /* ---------- 导出 ---------- */
