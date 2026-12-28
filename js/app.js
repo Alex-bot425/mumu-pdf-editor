@@ -36,7 +36,8 @@ var docSeq = 0;
 function $(id) { return document.getElementById(id); }
 var els = {};
 ['btn-open','btn-pages','btn-export','btn-open-empty','file-input','merge-input','btn-home','btn-scan','btn-scan-empty','scan-input',
- 'scan-modal','scan-preview','scan-count','btn-scan-rotate','btn-scan-crop','btn-scan-retake','btn-scan-more','btn-scan-cancel','btn-scan-done',
+ 'scan-modal','scan-preview','scan-count','btn-scan-rotate','btn-scan-crop','btn-scan-manual','btn-scan-retake','btn-scan-more','btn-scan-cancel','btn-scan-done',
+ 'scan-crop-editor','scan-crop-stage','scan-crop-img','scan-crop-poly','btn-scan-crop-clear','btn-scan-crop-cancel','btn-scan-crop-done',
  'empty','stage','loading','btn-viewmode',
  'docbar','filename','btn-prev','btn-next','page-indicator',
  'btn-zoom-in','btn-zoom-out','zoom-label','toolbar','tool-options',
@@ -284,8 +285,9 @@ els['btn-home'].addEventListener('click', goHome);
 var scanPages = [];        // 已确认的扫描页（JPEG dataURL）
 var scanRawCanvas = null;  // 当前照片原图
 var scanRotation = 0;
-var scanMode = 'color';
+var scanMode = 'bw';       // 默认强黑白：纯白底、纯黑字，像专业扫描仪
 var scanAutoCrop = true;   // 自动找纸边+透视拉正，默认开
+var scanManualQuad = null; // 手动裁边四角（归一化），优先于自动检测；新照片重置
 var scanCurrentUrl = null;
 // 纸边检测缓存：同一张照片同一旋转角只检测一次，切换模式不重复算
 var scanQuadCache = { raw: null, rotation: -1, quad: null };
@@ -303,11 +305,17 @@ els['btn-scan-more'].addEventListener('click', function () {
   els['scan-input'].click();
 });
 els['btn-scan-cancel'].addEventListener('click', function () {
-  scanPages = []; scanCurrentUrl = null; scanRawCanvas = null;
+  scanPages = []; scanCurrentUrl = null; scanRawCanvas = null; scanManualQuad = null;
+  closeScanCropEditor();
   els['scan-modal'].classList.add('hidden');
 });
 els['btn-scan-rotate'].addEventListener('click', function () {
+  closeScanCropEditor(); // 编辑中旋转会让角点坐标失效，先退出编辑
   scanRotation = (scanRotation + 90) % 360;
+  if (scanManualQuad) {
+    scanManualQuad = scanManualQuad.map(function (p) { return { x: 1 - p.y, y: p.x }; });
+    scanManualQuad = [scanManualQuad[3], scanManualQuad[0], scanManualQuad[1], scanManualQuad[2]];
+  }
   renderScanPreview();
 });
 els['btn-scan-crop'].addEventListener('click', function () {
@@ -346,7 +354,7 @@ async function loadScanPhoto(file) {
     } catch (err) {
       bmp = await createImageBitmap(file);
     }
-    var maxDim = 1800;
+    var maxDim = 2400; // 小字书页需要更高分辨率，检测仍在小图上做
     var scale = Math.min(1, maxDim / Math.max(bmp.width, bmp.height));
     scanRawCanvas = document.createElement('canvas');
     scanRawCanvas.width = Math.round(bmp.width * scale);
@@ -354,6 +362,8 @@ async function loadScanPhoto(file) {
     scanRawCanvas.getContext('2d').drawImage(bmp, 0, 0, scanRawCanvas.width, scanRawCanvas.height);
     if (bmp.close) bmp.close();
     scanRotation = 0;
+    scanManualQuad = null; // 新照片（重拍/再拍一张）重置手动裁边
+    closeScanCropEditor();
     renderScanPreview();
     els['scan-modal'].classList.remove('hidden');
   } catch (err) {
@@ -371,6 +381,8 @@ function updateScanCount() {
   });
   els['btn-scan-crop'].textContent = '自动裁边：' + (scanAutoCrop ? '开' : '关');
   els['btn-scan-crop'].classList.toggle('active', scanAutoCrop);
+  els['btn-scan-manual'].textContent = scanManualQuad ? '手动裁边 ✓' : '手动裁边';
+  els['btn-scan-manual'].classList.toggle('active', !!scanManualQuad);
 }
 
 // 在缩小图（宽约 400）上检测纸边四角，检测不到返回 null 用整图。结果按照片+旋转角缓存。
@@ -391,7 +403,9 @@ function detectScanQuad(rotatedCanvas) {
     var gray = new Float32Array(smallW * smallH);
     for (var i = 0; i < gray.length; i++) {
       var j = i * 4;
-      gray[i] = 0.299 * pixels[j] + 0.587 * pixels[j + 1] + 0.114 * pixels[j + 2];
+      var lum = 0.299 * pixels[j] + 0.587 * pixels[j + 1] + 0.114 * pixels[j + 2];
+      // 纸面接近中性白；取亮度与三通道最小值的平均，压低红封面、黄地板等彩色背景
+      gray[i] = (lum + Math.min(pixels[j], pixels[j + 1], pixels[j + 2])) / 2;
     }
     quad = PdfCore.detectDocumentQuad(gray, smallW, smallH);
   } catch (err) {
@@ -401,8 +415,8 @@ function detectScanQuad(rotatedCanvas) {
   return quad;
 }
 
-function renderScanPreview() {
-  if (!scanRawCanvas) return;
+// 当前照片按 scanRotation 旋转后的整图画布（裁边坐标都以它为基准）
+function rotatedScanCanvas() {
   var src = scanRawCanvas;
   var swap = scanRotation === 90 || scanRotation === 270;
   var canvas = document.createElement('canvas');
@@ -413,27 +427,33 @@ function renderScanPreview() {
   ctx.rotate(scanRotation * Math.PI / 180);
   ctx.drawImage(src, -src.width / 2, -src.height / 2);
   ctx.setTransform(1, 0, 0, 1, 0, 0);
-  // 自动裁边与增强相互独立：原图模式也裁边拉正，检测失败用整图
-  if (scanAutoCrop) {
-    var quad = detectScanQuad(canvas);
-    if (quad) {
-      try {
-        var imgData = ctx.getImageData(0, 0, canvas.width, canvas.height);
-        var warped = PdfCore.warpPerspective(imgData.data, canvas.width, canvas.height, quad);
-        if (warped) {
-          var warpCanvas = document.createElement('canvas');
-          warpCanvas.width = warped.width;
-          warpCanvas.height = warped.height;
-          warpCanvas.getContext('2d').putImageData(
-            new ImageData(warped.data, warped.width, warped.height), 0, 0);
-          canvas = warpCanvas;
-          ctx = canvas.getContext('2d');
-        }
-      } catch (err) { /* 拉正失败就用整图 */ }
-    }
+  return canvas;
+}
+
+function renderScanPreview() {
+  if (!scanRawCanvas) return;
+  var canvas = rotatedScanCanvas();
+  var ctx = canvas.getContext('2d');
+  // 裁边与增强相互独立：原图模式也裁边拉正。手动四角优先于自动检测，
+  // 都没有（或检测失败）就用整图。
+  var quad = scanManualQuad || (scanAutoCrop ? detectScanQuad(canvas) : null);
+  if (quad) {
+    try {
+      var imgData = ctx.getImageData(0, 0, canvas.width, canvas.height);
+      var warped = PdfCore.warpPerspective(imgData.data, canvas.width, canvas.height, quad);
+      if (warped) {
+        var warpCanvas = document.createElement('canvas');
+        warpCanvas.width = warped.width;
+        warpCanvas.height = warped.height;
+        warpCanvas.getContext('2d').putImageData(
+          new ImageData(warped.data, warped.width, warped.height), 0, 0);
+        canvas = warpCanvas;
+        ctx = canvas.getContext('2d');
+      }
+    } catch (err) { /* 拉正失败就用整图 */ }
   }
   if (scanMode !== 'original') enhanceScan(ctx, canvas.width, canvas.height, scanMode);
-  scanCurrentUrl = canvas.toDataURL('image/jpeg', 0.88);
+  scanCurrentUrl = canvas.toDataURL('image/jpeg', 0.92);
   els['scan-preview'].src = scanCurrentUrl;
   updateScanCount();
 }
@@ -445,11 +465,97 @@ function enhanceScan(ctx, w, h, mode) {
   ctx.putImageData(img, 0, 0);
 }
 
+/* ---------- 手动裁边 ----------
+   自动找边失败或找得不准时兜底：在整图上拖四个角点对准纸边，
+   完成后按四角透视拉正（复用 warpPerspective），手动结果优先于自动。 */
+var scanCropDraft = null; // 编辑中的四角（归一化，左上/右上/右下/左下）
+
+function drawScanCropDraft() {
+  if (!scanCropDraft) return;
+  els['scan-crop-poly'].setAttribute('points', scanCropDraft.map(function (p) {
+    return (p.x * 100).toFixed(2) + ',' + (p.y * 100).toFixed(2);
+  }).join(' '));
+  document.querySelectorAll('.scan-crop-handle').forEach(function (hd) {
+    var p = scanCropDraft[Number(hd.dataset.corner)];
+    hd.style.left = (p.x * 100) + '%';
+    hd.style.top = (p.y * 100) + '%';
+  });
+}
+
+function openScanCropEditor() {
+  if (!scanRawCanvas) return;
+  var canvas = rotatedScanCanvas();
+  // 初始四角：已有手动结果 > 自动检测结果 > 内缩矩形
+  var initial = scanManualQuad || detectScanQuad(canvas) || [
+    { x: 0.08, y: 0.08 }, { x: 0.92, y: 0.08 },
+    { x: 0.92, y: 0.92 }, { x: 0.08, y: 0.92 }
+  ];
+  scanCropDraft = initial.map(function (p) { return { x: p.x, y: p.y }; });
+  els['scan-crop-img'].src = canvas.toDataURL('image/jpeg', 0.85);
+  els['scan-preview'].classList.add('hidden');
+  els['scan-crop-editor'].classList.remove('hidden');
+  drawScanCropDraft();
+}
+
+function closeScanCropEditor() {
+  scanCropDraft = null;
+  els['scan-crop-editor'].classList.add('hidden');
+  els['scan-preview'].classList.remove('hidden');
+}
+
+els['btn-scan-manual'].addEventListener('click', openScanCropEditor);
+els['btn-scan-crop-cancel'].addEventListener('click', closeScanCropEditor);
+els['btn-scan-crop-done'].addEventListener('click', function () {
+  if (scanCropDraft) scanManualQuad = scanCropDraft;
+  closeScanCropEditor();
+  renderScanPreview();
+});
+els['btn-scan-crop-clear'].addEventListener('click', function () {
+  scanManualQuad = null;
+  closeScanCropEditor();
+  renderScanPreview();
+});
+
+// 角点拖动：pointer 事件统一处理触摸/鼠标，setPointerCapture 保证拖出角点也不丢
+document.querySelectorAll('.scan-crop-handle').forEach(function (hd) {
+  hd.addEventListener('pointerdown', function (e) {
+    if (!scanCropDraft) return;
+    e.preventDefault();
+    var corner = Number(hd.dataset.corner);
+    try { hd.setPointerCapture(e.pointerId); } catch (err) { /* 老浏览器忽略 */ }
+    function onMove(ev) {
+      var rect = els['scan-crop-stage'].getBoundingClientRect();
+      if (!rect.width || !rect.height) return;
+      var x = (ev.clientX - rect.left) / rect.width;
+      var y = (ev.clientY - rect.top) / rect.height;
+      scanCropDraft[corner] = {
+        x: Math.max(0, Math.min(1, x)),
+        y: Math.max(0, Math.min(1, y))
+      };
+      drawScanCropDraft();
+    }
+    function onUp() {
+      hd.removeEventListener('pointermove', onMove);
+      hd.removeEventListener('pointerup', onUp);
+      hd.removeEventListener('pointercancel', onUp);
+    }
+    hd.addEventListener('pointermove', onMove);
+    hd.addEventListener('pointerup', onUp);
+    hd.addEventListener('pointercancel', onUp);
+  });
+});
+
 els['btn-scan-done'].addEventListener('click', async function () {
+  if (scanCropDraft) { // 还在手动裁边编辑中就点完成：先应用裁边再生成
+    scanManualQuad = scanCropDraft;
+    closeScanCropEditor();
+    renderScanPreview();
+  }
   var pages = scanPages.slice();
   if (scanCurrentUrl) pages.push(scanCurrentUrl);
   if (!pages.length) return;
-  scanPages = []; scanCurrentUrl = null; scanRawCanvas = null;
+  scanPages = []; scanCurrentUrl = null; scanRawCanvas = null; scanManualQuad = null;
+  closeScanCropEditor();
   els['scan-modal'].classList.add('hidden');
   setLoading(true, '正在生成扫描 PDF…');
   try {

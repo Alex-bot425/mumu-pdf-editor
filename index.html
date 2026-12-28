@@ -127,12 +127,31 @@
     </div>
     <p class="modal-tip" id="scan-count"></p>
     <img id="scan-preview" alt="扫描预览">
+    <div id="scan-crop-editor" class="hidden">
+      <p class="modal-tip">拖动四个角点对准纸边，框内就是扫描范围。</p>
+      <div id="scan-crop-stage">
+        <img id="scan-crop-img" alt="手动裁边">
+        <svg id="scan-crop-svg" viewBox="0 0 100 100" preserveAspectRatio="none">
+          <polygon id="scan-crop-poly" points=""></polygon>
+        </svg>
+        <div class="scan-crop-handle" data-corner="0"></div>
+        <div class="scan-crop-handle" data-corner="1"></div>
+        <div class="scan-crop-handle" data-corner="2"></div>
+        <div class="scan-crop-handle" data-corner="3"></div>
+      </div>
+      <div class="modal-actions">
+        <button id="btn-scan-crop-clear" class="btn">清除手动裁边</button>
+        <button id="btn-scan-crop-cancel" class="btn">取消</button>
+        <button id="btn-scan-crop-done" class="btn primary">完成裁边</button>
+      </div>
+    </div>
     <div class="scan-modes">
+      <button class="btn small scan-mode" data-scan-mode="bw">文档黑白</button>
       <button class="btn small scan-mode" data-scan-mode="color">文档彩色</button>
-      <button class="btn small scan-mode" data-scan-mode="bw">黑白扫描</button>
       <button class="btn small scan-mode" data-scan-mode="original">原图</button>
       <button id="btn-scan-rotate" class="btn small">旋转</button>
       <button id="btn-scan-crop" class="btn small">自动裁边：开</button>
+      <button id="btn-scan-manual" class="btn small">手动裁边</button>
     </div>
     <div class="modal-actions">
       <button id="btn-scan-retake" class="btn">重拍这张</button>

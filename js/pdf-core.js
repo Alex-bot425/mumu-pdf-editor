@@ -153,7 +153,8 @@
   }
 
   // 文档扫描增强：估计纸面光影背景并除掉，褶皱/阴影被抹平、背景推向纯白、字迹压深。
-  // data 为 RGBA 像素数组（原地修改），mode: 'color' 保留彩色章，'bw' 纯黑白文档。
+  // data 为 RGBA 像素数组（原地修改），mode: 'bw' 强黑白（默认，纯白底纯黑字），
+  // 'color' 保留彩色章并去黄。两模式都做 unsharp 锐化，小字不发虚。
   function enhanceScanPixels(data, w, h, mode) {
     var n = w * h;
     var gray = new Float32Array(n);
@@ -161,85 +162,149 @@
       var j = i * 4;
       gray[i] = 0.299 * data[j] + 0.587 * data[j + 1] + 0.114 * data[j + 2];
     }
-    // 背景估计：分块取最大值（纸面最亮处）→ 小图模糊 → 双线性放大，得到平滑光影图
-    var block = Math.max(8, Math.round(Math.min(w, h) / 28));
+    // 背景估计：分块取最大值（纸面最亮处）→ 小图模糊 → 双线性放大，得到平滑光影图。
+    // 彩色模式三通道各估一份背景，各通道除以自己的背景 = 白平衡，纸面去黄。
+    var block = Math.max(8, Math.round(Math.min(w, h) / 48)); // 块小一点，背景更贴合书脊阴影等局部光影
     var bw2 = Math.ceil(w / block), bh2 = Math.ceil(h / block);
-    var small = new Float32Array(bw2 * bh2);
+    var channels = mode === 'color' ? 4 : 1; // 0=灰度，1..3=R/G/B（仅彩色）
+    var smalls = [];
+    for (var ch0 = 0; ch0 < channels; ch0++) smalls.push(new Float32Array(bw2 * bh2));
     for (var by = 0; by < bh2; by++) {
       for (var bx = 0; bx < bw2; bx++) {
-        var mx = 0;
         var y0 = by * block, x0 = bx * block;
         var y1 = Math.min(h, y0 + block), x1 = Math.min(w, x0 + block);
+        var mx0 = 0, mx1 = 0, mx2 = 0, mx3 = 0;
         for (var y = y0; y < y1; y++) {
           var row = y * w;
-          for (var x = x0; x < x1; x++) if (gray[row + x] > mx) mx = gray[row + x];
+          for (var x = x0; x < x1; x++) {
+            var idx0 = row + x;
+            if (gray[idx0] > mx0) mx0 = gray[idx0];
+            if (channels > 1) {
+              var p0 = idx0 * 4;
+              if (data[p0] > mx1) mx1 = data[p0];
+              if (data[p0 + 1] > mx2) mx2 = data[p0 + 1];
+              if (data[p0 + 2] > mx3) mx3 = data[p0 + 2];
+            }
+          }
         }
-        small[by * bw2 + bx] = mx;
+        var si = by * bw2 + bx;
+        smalls[0][si] = mx0;
+        if (channels > 1) { smalls[1][si] = mx1; smalls[2][si] = mx2; smalls[3][si] = mx3; }
       }
     }
     // 小图上做几遍 3x3 模糊，让光影过渡平滑
-    for (var pass = 0; pass < 6; pass++) {
-      var tmp = new Float32Array(small.length);
-      for (var yy = 0; yy < bh2; yy++) {
-        for (var xx = 0; xx < bw2; xx++) {
-          var sum = 0, cnt = 0;
-          for (var dy = -1; dy <= 1; dy++) {
-            var sy = yy + dy; if (sy < 0 || sy >= bh2) continue;
-            for (var dx = -1; dx <= 1; dx++) {
-              var sx = xx + dx; if (sx < 0 || sx >= bw2) continue;
-              sum += small[sy * bw2 + sx]; cnt++;
+    for (var ci0 = 0; ci0 < channels; ci0++) {
+      var small = smalls[ci0];
+      // 彩色通道背景多模糊几遍：把纸面底色扩散进红章内部，避免章被白平衡洗淡
+      var passCount = ci0 === 0 ? 4 : 12;
+      for (var pass = 0; pass < passCount; pass++) {
+        var tmp = new Float32Array(small.length);
+        for (var yy = 0; yy < bh2; yy++) {
+          for (var xx = 0; xx < bw2; xx++) {
+            var sum = 0, cnt = 0;
+            for (var dy = -1; dy <= 1; dy++) {
+              var sy = yy + dy; if (sy < 0 || sy >= bh2) continue;
+              for (var dx = -1; dx <= 1; dx++) {
+                var sx = xx + dx; if (sx < 0 || sx >= bw2) continue;
+                sum += small[sy * bw2 + sx]; cnt++;
+              }
             }
+            tmp[yy * bw2 + xx] = sum / cnt;
           }
-          tmp[yy * bw2 + xx] = sum / cnt;
+        }
+        small = tmp;
+      }
+      smalls[ci0] = small;
+    }
+    // 双线性放大背景到全图（预计算每行/列的插值位置，避免逐像素函数调用）
+    var xIx = new Int32Array(w), xTx = new Float32Array(w);
+    var yIy = new Int32Array(h), yTy = new Float32Array(h);
+    for (var px0 = 0; px0 < w; px0++) {
+      var fx = (px0 + 0.5) / block - 0.5;
+      xIx[px0] = Math.floor(fx); xTx[px0] = fx - xIx[px0];
+    }
+    for (var py0 = 0; py0 < h; py0++) {
+      var fy = (py0 + 0.5) / block - 0.5;
+      yIy[py0] = Math.floor(fy); yTy[py0] = fy - yIy[py0];
+    }
+    function clampIdx(v, max) { return v < 0 ? 0 : v > max ? max : v; }
+    var bgs = [];
+    for (var ci1 = 0; ci1 < channels; ci1++) {
+      var sm = smalls[ci1];
+      var bgFull = new Float32Array(n);
+      for (var py1 = 0; py1 < h; py1++) {
+        var iy = yIy[py1], ty = yTy[py1];
+        var iyA = clampIdx(iy, bh2 - 1) * bw2, iyB = clampIdx(iy + 1, bh2 - 1) * bw2;
+        var rowOff = py1 * w;
+        for (var px1 = 0; px1 < w; px1++) {
+          var ix = xIx[px1], tx = xTx[px1];
+          var ixA = clampIdx(ix, bw2 - 1), ixB = clampIdx(ix + 1, bw2 - 1);
+          var top = sm[iyA + ixA] * (1 - tx) + sm[iyA + ixB] * tx;
+          var bot = sm[iyB + ixA] * (1 - tx) + sm[iyB + ixB] * tx;
+          bgFull[rowOff + px1] = top * (1 - ty) + bot * ty;
         }
       }
-      small = tmp;
+      bgs.push(bgFull);
     }
-    function bgAt(x, y) {
-      var fx = (x + 0.5) / block - 0.5, fy = (y + 0.5) / block - 0.5;
-      var ix = Math.floor(fx), iy = Math.floor(fy);
-      var tx = fx - ix, ty = fy - iy;
-      function s(cx, cy) {
-        cx = cx < 0 ? 0 : cx >= bw2 ? bw2 - 1 : cx;
-        cy = cy < 0 ? 0 : cy >= bh2 ? bh2 - 1 : cy;
-        return small[cy * bw2 + cx];
+    // unsharp 锐化准备：灰度做半径 1 的可分离盒模糊，细节 = 原图 - 模糊
+    var blurTmp = new Float32Array(n), blurGray = new Float32Array(n);
+    for (var hy = 0; hy < h; hy++) {
+      var hRow = hy * w;
+      for (var hx = 0; hx < w; hx++) {
+        var xl = hx > 0 ? hx - 1 : 0, xr = hx < w - 1 ? hx + 1 : w - 1;
+        blurTmp[hRow + hx] = (gray[hRow + xl] + gray[hRow + hx] * 2 + gray[hRow + xr]) / 4;
       }
-      var top = s(ix, iy) * (1 - tx) + s(ix + 1, iy) * tx;
-      var bot = s(ix, iy + 1) * (1 - tx) + s(ix + 1, iy + 1) * tx;
-      return top * (1 - ty) + bot * ty;
+    }
+    for (var vy = 0; vy < h; vy++) {
+      var yu = vy > 0 ? vy - 1 : 0, yd = vy < h - 1 ? vy + 1 : h - 1;
+      var vRow = vy * w, uRow = yu * w, dRow = yd * w;
+      for (var vx = 0; vx < w; vx++) {
+        blurGray[vRow + vx] = (blurTmp[uRow + vx] + blurTmp[vRow + vx] * 2 + blurTmp[dRow + vx]) / 4;
+      }
     }
     function clamp255(v) { return v < 0 ? 0 : v > 255 ? 255 : v; }
-    for (var py = 0; py < h; py++) {
-      for (var px = 0; px < w; px++) {
-        var idx = py * w + px, p = idx * 4;
-        var bg = bgAt(px, py);
-        if (bg < 40) bg = 40; // 防除零，极暗处不强行提亮
-        var norm = gray[idx] / bg; // 1=纸面，越小越是字迹
-        if (mode === 'bw') {
-          // 软阈值：纸面(含褶皱)归白，字迹归黑，边缘保留灰阶抗锯齿
-          var v;
-          if (norm >= 0.86) v = 255;
-          else if (norm <= 0.55) v = 0;
-          else v = 255 * (norm - 0.55) / 0.31;
-          data[p] = data[p + 1] = data[p + 2] = v;
-        } else {
-          // 彩色：各通道除以背景光影，再拉伸并把近白推向纯白，章和彩色保留
-          var mxc = Math.max(data[p], data[p + 1], data[p + 2]);
-          var mnc = Math.min(data[p], data[p + 1], data[p + 2]);
-          var colorful = mxc - mnc > 35;
-          for (var c = 0; c < 3; c++) {
-            var cv = data[p + c] * 255 / bg;
-            cv = (cv - 45) * 255 / (242 - 45);
-            cv = clamp255(cv);
-            if (!colorful && cv > 212) cv = 255 - (255 - cv) * 0.3;
-            data[p + c] = cv;
-          }
-          // 轻微增饱和，让红章更像扫描件
-          var g2 = 0.299 * data[p] + 0.587 * data[p + 1] + 0.114 * data[p + 2];
-          if (g2 < 235) {
-            for (var c2 = 0; c2 < 3; c2++) {
-              data[p + c2] = clamp255(g2 + (data[p + c2] - g2) * 1.15);
-            }
+    var sharpK = mode === 'bw' ? 1.1 : 0.8; // 锐化强度：黑白更狠，彩色收一点防噪点
+    for (var idx = 0; idx < n; idx++) {
+      var p = idx * 4;
+      var bg = bgs[0][idx];
+      if (bg < 40) bg = 40; // 防除零，极暗处不强行提亮
+      // 锐化后的灰度再除以背景：字芯更黑、纸面更白，小字边缘不发虚
+      var sharpGray = gray[idx] + sharpK * (gray[idx] - blurGray[idx]);
+      var norm = sharpGray / bg; // 1=纸面，越小越是字迹
+      if (mode === 'bw') {
+        // 强黑白软阈值（比旧版陡得多）：norm>=0.78 纯白，<=0.58 纯黑，
+        // 中间窄带保留抗锯齿。淡字（norm~0.6）也压到近黑，褶皱阴影（~0.8）归白。
+        var v;
+        if (norm >= 0.78) v = 255;
+        else if (norm <= 0.58) v = 0;
+        else {
+          var t = (norm - 0.58) / 0.20;
+          v = 255 * t * t * (3 - 2 * t); // smoothstep，边缘过渡自然
+        }
+        data[p] = data[p + 1] = data[p + 2] = v;
+      } else {
+        // 彩色：各通道除以自己的背景（白平衡去黄），锐化量按背景比例加回，
+        // 再 gamma 压暗中间调让字迹变黑，近白推向纯白，章和彩色保留。
+        var mxc = Math.max(data[p], data[p + 1], data[p + 2]);
+        var mnc = Math.min(data[p], data[p + 1], data[p + 2]);
+        var colorful = mxc - mnc > 35;
+        var sharpDelta = sharpK * (gray[idx] - blurGray[idx]) * 255 / bg;
+        for (var c = 0; c < 3; c++) {
+          var bgc = bgs[c + 1][idx];
+          if (bgc < 40) bgc = 40;
+          var cv = data[p + c] * 255 / bgc + sharpDelta;
+          cv = clamp255(cv);
+          cv = 255 * Math.pow(cv / 255, 1.55); // gamma：纸面几乎不变，灰字压黑
+          cv = (cv - 28) * 255 / (238 - 28);
+          cv = clamp255(cv);
+          if (!colorful && cv > 198) cv = 255 - (255 - cv) * 0.22;
+          data[p + c] = cv;
+        }
+        // 轻微增饱和，让红章更像扫描件
+        var g2 = 0.299 * data[p] + 0.587 * data[p + 1] + 0.114 * data[p + 2];
+        if (g2 < 235) {
+          for (var c2 = 0; c2 < 3; c2++) {
+            data[p + c2] = clamp255(g2 + (data[p + c2] - g2) * 1.15);
           }
         }
       }
@@ -311,6 +376,14 @@
       var between = wB * wF * (mB - mF) * (mB - mF);
       if (between > bestVar) { bestVar = between; thr = t; }
     }
+    var brightSum0 = 0, brightCnt0 = 0;
+    for (var b0 = 0; b0 < total; b0++) {
+      if (img[b0] > thr) { brightSum0 += img[b0]; brightCnt0++; }
+    }
+    // 多阈值尝试：单 Otsu 在“亮地板+白书页”场景会把整幅连成一片，
+    // 抬高阈值后书页才单独成形。逐个尝试候选阈值，按分数选最好的四边形；
+    // 全部不过校验就返回 null（宁可不裁，手动裁边兜底）。
+    function tryThreshold(thr) {
     // 两类亮度差太小 = 画面里没有明显的“亮纸面”，放弃（如纯桌面、整幅均匀）
     var darkSum = 0, darkCnt = 0, brightSum = 0, brightCnt = 0;
     var bin = new Uint8Array(total);
@@ -540,7 +613,7 @@
     }
     // 连通域应基本填满四边形（否则形状不是一张纸）
     var fillRatio = bestArea / quadArea;
-    if (fillRatio < 0.80 || fillRatio > 1.08) return null;
+    if (fillRatio < 0.70 || fillRatio > 1.08) return null;
 
     // 四边形内外亮度差 + 边缘两侧对比（防渐变桌面之类误检）
     function pointInQuad(x, y) {
@@ -592,20 +665,48 @@
         edgeSamples++;
       }
     }
-    if (edgeSamples >= 12 && edgeDiffSum / edgeSamples < 15) return null;
+    var edgeDiff = edgeSamples >= 12 ? edgeDiffSum / edgeSamples : 0;
+    if (edgeSamples >= 12 && edgeDiff < 15) return null;
+    if (fillRatio < 0.80 && edgeDiff < 30) return null; // 填充不满时必须有强纸边才信
 
-    return quadPts.map(function (p) {
+    var quadOut = quadPts.map(function (p) {
       return {
         x: Math.max(0, Math.min(1, p[0] / (dw - 1))),
         y: Math.max(0, Math.min(1, p[1] / (dh - 1)))
       };
     });
+    // 候选分数：填充率越接近 1、边缘对比越强、面积越像一页纸，分数越高。
+    // 角点贴着画面边、面积接近整幅的候选多半是把背景也圈进来了，重罚。
+    var borderCorners = 0;
+    quadOut.forEach(function (p) {
+      if (p.x <= 0.002 || p.x >= 0.998 || p.y <= 0.002 || p.y >= 0.998) borderCorners++;
+      // 角点正好落在画面角上，多半是把亮背景圈进来了（如亮地板连通书页）
+      if ((p.x <= 0.002 || p.x >= 0.998) && (p.y <= 0.002 || p.y >= 0.998)) borderCorners += 2;
+    });
+    var score = fillRatio * 2 + Math.min(edgeDiff, 70) / 35 +
+      (quadFrac > 0.35 && quadFrac < 0.85 ? 0.5 : 0) -
+      borderCorners * 0.8 - (quadFrac > 0.88 ? (quadFrac - 0.88) * 8 : 0);
+    return { quad: quadOut, score: score };
+    }
+    var brightMean = brightCnt0 ? brightSum0 / brightCnt0 : 255;
+    var candThrs = [thr];
+    [0.30, 0.50, 0.65, 0.80, 0.92].forEach(function (f) {
+      var ct = Math.round(thr + f * (brightMean - thr));
+      if (ct > thr + 8 && candThrs.indexOf(ct) < 0) candThrs.push(ct);
+    });
+    var bestCand = null;
+    for (var cti = 0; cti < candThrs.length; cti++) {
+      var candRes = tryThreshold(candThrs[cti]);
+      if (candRes && (!bestCand || candRes.score > bestCand.score)) bestCand = candRes;
+    }
+    // 分数太低的候选多半圈进了背景，宁可不裁（手动裁边兜底）
+    return bestCand && bestCand.score > 0.5 ? bestCand.quad : null;
   }
 
   /*
    * 透视拉正：warpPerspective(data, w, h, quad)
    * data 为 RGBA 像素，quad 为归一化四角（左上/右上/右下/左下）。
-   * 返回 { data, width, height } 矩形图，双线性采样，长边上限 1800。
+   * 返回 { data, width, height } 矩形图，双线性采样，长边上限 2400。
    */
   function warpPerspective(data, w, h, quad) {
     if (!data || !w || !h || !quad || quad.length !== 4) return null;
@@ -615,7 +716,7 @@
     var outH = Math.round((dist(src[0], src[3]) + dist(src[1], src[2])) / 2);
     outW = Math.max(2, outW);
     outH = Math.max(2, outH);
-    var cap = 1800 / Math.max(outW, outH);
+    var cap = 2400 / Math.max(outW, outH);
     if (cap < 1) {
       outW = Math.max(2, Math.round(outW * cap));
       outH = Math.max(2, Math.round(outH * cap));

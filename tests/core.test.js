@@ -146,6 +146,54 @@ async function makeDoc(pageCount, presetRotationPage) {
     [{ x: 0.4, y: 0.4 }, { x: 0.6, y: 0.4 }, { x: 0.6, y: 0.6 }, { x: 0.4, y: 0.6 }], 225, 60, true);
   check('纸太小不裁 (null)', PdfCore.detectDocumentQuad(smallPaper.gray, 800, 1000) === null);
 
+  // --- 扫描增强：强黑白 / 彩色去黄（合成场景） ---
+  // 黄纸（230,210,160）带渐变阴影 + 淡字（norm~0.6）+ 红章
+  function makePaper(w, h) {
+    const rgba = new Uint8ClampedArray(w * h * 4);
+    for (let y = 0; y < h; y++) {
+      for (let x = 0; x < w; x++) {
+        const shade = 0.82 + 0.18 * (x / w); // 左暗右亮的光影
+        let r = 230 * shade, g = 210 * shade, b = 160 * shade;
+        if (y % 46 > 14 && y % 46 < 22 && x % 18 < 12) { r *= 0.6; g *= 0.6; b *= 0.6; } // 淡字
+        if ((x - 650) ** 2 + (y - 850) ** 2 < 3600) { r = 200 * shade; g = 60 * shade; b = 50 * shade; } // 红章
+        const i = (y * w + x) * 4;
+        rgba[i] = r; rgba[i + 1] = g; rgba[i + 2] = b; rgba[i + 3] = 255;
+      }
+    }
+    return rgba;
+  }
+  function regionStats(rgba, w, h) {
+    let bgWhite = 0, bgN = 0, textBlack = 0, textN = 0, bgChanDiff = 0;
+    for (let y = 0; y < h; y++) {
+      for (let x = 0; x < w; x++) {
+        const i = (y * w + x) * 4;
+        const isText = y % 46 > 14 && y % 46 < 22 && x % 18 < 12;
+        const isStamp = (x - 650) ** 2 + (y - 850) ** 2 < 3600;
+        if (isText && !isStamp) { textN++; if (rgba[i] < 40) textBlack++; }
+        else if (!isStamp && y % 46 > 30) {
+          bgN++;
+          if (rgba[i] > 245 && rgba[i + 1] > 245 && rgba[i + 2] > 245) bgWhite++;
+          bgChanDiff += Math.max(rgba[i], rgba[i + 1], rgba[i + 2]) -
+                        Math.min(rgba[i], rgba[i + 1], rgba[i + 2]);
+        }
+      }
+    }
+    return { bgWhiteFrac: bgWhite / bgN, textBlackFrac: textBlack / textN, bgChanDiff: bgChanDiff / bgN };
+  }
+  const bwData = makePaper(800, 1000);
+  PdfCore.enhanceScanPixels(bwData, 800, 1000, 'bw');
+  const bwStats = regionStats(bwData, 800, 1000);
+  check('强黑白：背景纯白占比 > 0.95（实际 ' + bwStats.bgWhiteFrac.toFixed(3) + ')', bwStats.bgWhiteFrac > 0.95);
+  check('强黑白：淡字压黑占比 > 0.9（实际 ' + bwStats.textBlackFrac.toFixed(3) + ')', bwStats.textBlackFrac > 0.9);
+  const colorData = makePaper(800, 1000);
+  PdfCore.enhanceScanPixels(colorData, 800, 1000, 'color');
+  const colorStats = regionStats(colorData, 800, 1000);
+  check('文档彩色：背景纯白占比 > 0.9（实际 ' + colorStats.bgWhiteFrac.toFixed(3) + ')', colorStats.bgWhiteFrac > 0.9);
+  check('文档彩色：去黄（背景通道差 < 12，实际 ' + colorStats.bgChanDiff.toFixed(1) + ')', colorStats.bgChanDiff < 12);
+  const stampIdx = (850 * 800 + 650) * 4;
+  check('文档彩色：红章保留 (R=' + colorData[stampIdx] + ' G=' + colorData[stampIdx + 1] + ')',
+    colorData[stampIdx] > colorData[stampIdx + 1] + 50);
+
   // 保存样本供人工查看
   fs.writeFileSync(path.join(__dirname, 'sample-output.pdf'), out);
   console.log('sample-output.pdf 已生成，' + out.length + ' 字节');
