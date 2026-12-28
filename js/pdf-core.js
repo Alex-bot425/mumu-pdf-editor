@@ -1091,7 +1091,29 @@
     return out;
   }
 
-  var api = { buildPdf: buildPdf, displayToPdf: displayToPdf, hexToRgb: hexToRgb, dataUrlToBytes: dataUrlToBytes, eraseStrokePoints: eraseStrokePoints, enhanceScanPixels: enhanceScanPixels, detectDocumentQuad: detectDocumentQuad, warpPerspective: warpPerspective, dewarpPage: dewarpPage };
+  /* ---------- 页面手势数学（平移 / 捏合缩放） ----------
+     抽成纯函数便于 Node 测试；app.js 负责把结果落到 scroll / zoom 上。 */
+  var MIN_ZOOM = 0.5, MAX_ZOOM = 4;
+  function clampZoom(zoom) {
+    if (!isFinite(zoom)) return 1;
+    return Math.min(MAX_ZOOM, Math.max(MIN_ZOOM, zoom));
+  }
+  // 捏合：新 zoom = 起始 zoom ×（当前双指距离 / 起始双指距离），并夹在范围内
+  function pinchZoom(startZoom, startDistance, currentDistance) {
+    if (!(startDistance > 0) || !(currentDistance > 0)) return clampZoom(startZoom);
+    return clampZoom(startZoom * currentDistance / startDistance);
+  }
+  // 单指平移：手指往哪拖，内容跟到哪（scroll 反向增减）
+  function panScroll(startScroll, startClient, currentClient) {
+    return startScroll - (currentClient - startClient);
+  }
+  // 锚点缩放后的 scroll：让页面内 fraction 处（0~1）在缩放后仍落在
+  // 视口 viewportPoint（相对滚动容器左上）下面，即中点下内容不动。
+  function anchoredScroll(pageOffset, pageSize, fraction, viewportPoint) {
+    return pageOffset + fraction * pageSize - viewportPoint;
+  }
+
+  var api = { buildPdf: buildPdf, displayToPdf: displayToPdf, hexToRgb: hexToRgb, dataUrlToBytes: dataUrlToBytes, eraseStrokePoints: eraseStrokePoints, enhanceScanPixels: enhanceScanPixels, detectDocumentQuad: detectDocumentQuad, warpPerspective: warpPerspective, dewarpPage: dewarpPage, clampZoom: clampZoom, pinchZoom: pinchZoom, panScroll: panScroll, anchoredScroll: anchoredScroll };
   if (typeof module !== 'undefined' && module.exports) module.exports = api;
   global.PdfCore = api;
 })(typeof window !== 'undefined' ? window : globalThis);

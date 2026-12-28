@@ -267,6 +267,7 @@ function goHome() {
   pageViews = [];
   els['stage'].innerHTML = '';
   els['stage-wrap'].scrollTop = 0;
+  els['stage-wrap'].scrollLeft = 0;
   els['empty'].classList.remove('hidden');
   els['stage'].classList.add('hidden');
   els['docbar'].classList.add('hidden');
@@ -652,8 +653,8 @@ function makePageBox(idx) {
   };
   el.addEventListener('pointerdown', function (e) { onPagePointerDown(e, view); });
   el.addEventListener('pointermove', function (e) { onPagePointerMove(e, view); });
-  el.addEventListener('pointerup', endDrag);
-  el.addEventListener('pointercancel', endDrag);
+  el.addEventListener('pointerup', function (e) { endDrag(e); });
+  el.addEventListener('pointercancel', function (e) { endDrag(e); });
   return view;
 }
 
@@ -719,6 +720,7 @@ function scrollToPage(idx, smooth) {
   if (!view) return;
   els['stage-wrap'].scrollTo({
     top: Math.max(0, view.el.offsetTop - 10),
+    left: els['stage-wrap'].scrollLeft,
     behavior: smooth ? 'smooth' : 'auto'
   });
 }
@@ -746,6 +748,7 @@ async function renderPage(anchor) {
   updateDocbar();
   var token = ++buildToken;
   var savedScroll = els['stage-wrap'].scrollTop;
+  var savedScrollLeft = els['stage-wrap'].scrollLeft;
   if (pageObserver) { pageObserver.disconnect(); pageObserver = null; }
   els['stage'].innerHTML = '';
   pageViews = [];
@@ -755,6 +758,7 @@ async function renderPage(anchor) {
     pageViews = [view];
     els['stage'].appendChild(view.el);
     els['stage-wrap'].scrollTop = anchor === 'top' ? 0 : savedScroll;
+    els['stage-wrap'].scrollLeft = anchor === 'top' ? 0 : savedScrollLeft;
     await renderView(view);
     return;
   }
@@ -781,12 +785,74 @@ async function renderPage(anchor) {
     buildAnnLayer(v);
     pageObserver.observe(v.el);
   });
-  if (anchor === 'top') els['stage-wrap'].scrollTop = 0;
-  else if (anchor === 'scroll') els['stage-wrap'].scrollTop = savedScroll;
-  else scrollToPage(state.current, false);
+  if (anchor === 'top') { els['stage-wrap'].scrollTop = 0; els['stage-wrap'].scrollLeft = 0; }
+  else if (anchor === 'scroll') {
+    els['stage-wrap'].scrollTop = savedScroll;
+    els['stage-wrap'].scrollLeft = savedScrollLeft;
+  } else scrollToPage(state.current, false);
   var cur = viewForIdx(state.current);
   if (cur) renderView(cur);
   updateDocbar();
+}
+
+/* ---------- 缩放（按钮 / 双指捏合 / 双击共用） ---------- */
+// 找 client 坐标下的锚点：所在页（不在页上取最近页）+ 页内比例 + 视口内位置
+function anchorAtClient(clientX, clientY) {
+  var wrapRect = els['stage-wrap'].getBoundingClientRect();
+  var best = null, bestDist = Infinity;
+  pageViews.forEach(function (view) {
+    var r = view.el.getBoundingClientRect();
+    var dx = clientX < r.left ? r.left - clientX : (clientX > r.right ? clientX - r.right : 0);
+    var dy = clientY < r.top ? r.top - clientY : (clientY > r.bottom ? clientY - r.bottom : 0);
+    var dist = dx * dx + dy * dy;
+    if (dist < bestDist) {
+      bestDist = dist;
+      best = {
+        view: view,
+        u: r.width ? Math.min(1, Math.max(0, (clientX - r.left) / r.width)) : 0.5,
+        v: r.height ? Math.min(1, Math.max(0, (clientY - r.top) / r.height)) : 0.5,
+        mx: clientX - wrapRect.left,
+        my: clientY - wrapRect.top
+      };
+    }
+  });
+  return best;
+}
+
+// 提交新 zoom：原地改页盒子尺寸（不重建 DOM、不闪），锚点内容保持在原视口位置，
+// 可见页按新尺寸清晰重渲染，远处页等滚到附近由观察器渲染。
+function applyZoom(newZoom, anchor) {
+  newZoom = PdfCore.clampZoom(newZoom);
+  var changed = Math.abs(newZoom - state.zoom) > 0.001;
+  state.zoom = newZoom;
+  updateDocbar();
+  if (!pageViews.length) return;
+  if (changed) {
+    pageViews.forEach(function (view) {
+      sizePageBox(view, view.aspect);
+      view.rendered = false;
+      drawInk(view);
+      buildAnnLayer(view);
+    });
+  }
+  if (anchor && anchor.view && pageViews.indexOf(anchor.view) !== -1) {
+    els['stage-wrap'].scrollLeft = PdfCore.anchoredScroll(
+      anchor.view.el.offsetLeft, anchor.view.cssW, anchor.u, anchor.mx);
+    els['stage-wrap'].scrollTop = PdfCore.anchoredScroll(
+      anchor.view.el.offsetTop, anchor.view.cssH, anchor.v, anchor.my);
+  }
+  if (changed) {
+    var wrapRect = els['stage-wrap'].getBoundingClientRect();
+    pageViews.forEach(function (view) {
+      var r = view.el.getBoundingClientRect();
+      if (r.bottom > wrapRect.top - 700 && r.top < wrapRect.bottom + 700) renderView(view);
+    });
+  }
+}
+
+function viewportCenterAnchor() {
+  var r = els['stage-wrap'].getBoundingClientRect();
+  return anchorAtClient(r.left + r.width / 2, r.top + r.height / 2);
 }
 
 function drawInk(view, previewStroke) {
@@ -854,10 +920,10 @@ function buildAnnLayer(view) {
 els['btn-prev'].addEventListener('click', function () { gotoPage(state.current - 1); });
 els['btn-next'].addEventListener('click', function () { gotoPage(state.current + 1); });
 els['btn-zoom-in'].addEventListener('click', function () {
-  state.zoom = Math.min(3, +(state.zoom + 0.25).toFixed(2)); renderPage('current');
+  applyZoom(+(state.zoom + 0.25).toFixed(2), viewportCenterAnchor());
 });
 els['btn-zoom-out'].addEventListener('click', function () {
-  state.zoom = Math.max(0.5, +(state.zoom - 0.25).toFixed(2)); renderPage('current');
+  applyZoom(+(state.zoom - 0.25).toFixed(2), viewportCenterAnchor());
 });
 var resizeTimer = null;
 var lastStageW = 0;
@@ -890,6 +956,7 @@ els['stage-wrap'].addEventListener('scroll', function () {
   });
 }, { passive: true });
 
+document.body.dataset.tool = state.tool;
 updateDocbar();
 
 /* ---------- 工具栏 ---------- */
@@ -976,8 +1043,164 @@ function strokeWidthFrac() {
 }
 
 /* ---------- 页面上的指针操作 ----------
-   每个页盒子各绑一套，批注作用在手指所在的那一页（view.idx）。 */
-var drag = null; // {mode:'draw'|'erase'|'move'|'resize', view, pageIdx, ...}
+   每个页盒子各绑一套，批注作用在手指所在的那一页（view.idx）。
+   单指：移动工具拖页面平移（拖文字/签名仍是移动批注），画笔/橡皮绘画；
+   双指：任意工具捏合缩放，第二指落下时取消并回滚正在进行的单指操作。 */
+var drag = null; // {mode:'draw'|'erase'|'move'|'resize'|'pan', view, pageIdx, pointerId, ...}
+var activePointers = {};   // pointerId -> {x, y, pointerType}
+var ignoredPointers = {};  // 捏合结束后还按着的那根手指，抬起前不触发任何操作
+var pinch = null;          // 双指捏合状态
+var lastTap = null;        // 双击缩放判定
+var panInertiaFrame = null;
+
+function stopPanInertia() {
+  if (panInertiaFrame) { cancelAnimationFrame(panInertiaFrame); panInertiaFrame = null; }
+}
+
+// 松手后的惯性滑动：手动平移也要有原生滚动的手感
+function startPanInertia(vx, vy) {
+  stopPanInertia();
+  var last = performance.now();
+  var step = function (now) {
+    var dt = Math.min(50, now - last);
+    last = now;
+    var wrap = els['stage-wrap'];
+    wrap.scrollLeft -= vx * dt;
+    wrap.scrollTop -= vy * dt;
+    var decay = Math.exp(-dt / 220);
+    vx *= decay; vy *= decay;
+    if (Math.hypot(vx, vy) > 0.02) panInertiaFrame = requestAnimationFrame(step);
+    else panInertiaFrame = null;
+  };
+  panInertiaFrame = requestAnimationFrame(step);
+}
+
+function registerPointer(e) {
+  activePointers[e.pointerId] = { x: e.clientX, y: e.clientY, pointerType: e.pointerType || 'touch' };
+}
+function unregisterPointer(e) {
+  delete activePointers[e.pointerId];
+  delete ignoredPointers[e.pointerId];
+}
+function touchPointers() {
+  var list = [];
+  Object.keys(activePointers).forEach(function (id) {
+    var p = activePointers[id];
+    if (p.pointerType === 'touch' && !ignoredPointers[id]) {
+      list.push({ id: isNaN(+id) ? id : +id, x: p.x, y: p.y });
+    }
+  });
+  return list;
+}
+
+// 第二指落下：回滚单指操作（半截笔画/擦除/批注拖动都不留、不记撤销）
+function cancelDragForPinch() {
+  if (!drag) return;
+  var spec = state.pages[drag.pageIdx];
+  if (drag.mode === 'draw') {
+    drawInk(drag.view); // 预览笔画还没进 annotations，重画即消失
+  } else if (drag.mode === 'erase') {
+    if (spec && drag.beforeAnnotations) spec.annotations = drag.beforeAnnotations;
+    drawInk(drag.view);
+    drag.view.cursor.classList.add('hidden');
+  } else if ((drag.mode === 'move' || drag.mode === 'resize') && spec) {
+    var ann = spec.annotations[drag.idx];
+    if (ann) { ann.u = drag.orig.u; ann.v = drag.orig.v; ann.wFrac = drag.orig.wFrac; ann.hFrac = drag.orig.hFrac; }
+    buildAnnLayer(drag.view);
+  }
+  if (typeof drag.historyLength === 'number') {
+    while (state.history.length > drag.historyLength) state.history.pop();
+    updateUndoBtn();
+  }
+  drag = null;
+}
+
+function startPinchIfReady() {
+  if (pinch) return true;
+  var pts = touchPointers();
+  if (pts.length < 2) return false;
+  cancelDragForPinch();
+  stopPanInertia();
+  var a = pts[0], b = pts[1];
+  var midX = (a.x + b.x) / 2, midY = (a.y + b.y) / 2;
+  var stageRect = els['stage'].getBoundingClientRect();
+  pinch = {
+    ids: [a.id, b.id],
+    startDist: Math.hypot(a.x - b.x, a.y - b.y),
+    startZoom: state.zoom,
+    startMidX: midX, startMidY: midY,
+    lastZoom: state.zoom, lastMidX: midX, lastMidY: midY,
+    anchor: anchorAtClient(midX, midY)
+  };
+  // 预览：transform 以双指中点为原点缩放，松手才真正重渲染，不闪不糊着拖
+  els['stage'].style.transformOrigin =
+    (midX - stageRect.left) + 'px ' + (midY - stageRect.top) + 'px';
+  els['stage'].classList.add('pinching');
+  return true;
+}
+
+// 返回 true 表示事件已被捏合/忽略手指消费，单指逻辑不要再处理
+function handleGesturePointerMove(e) {
+  var p = activePointers[e.pointerId];
+  if (p) { p.x = e.clientX; p.y = e.clientY; }
+  if (ignoredPointers[e.pointerId]) return true;
+  if (!pinch) return false;
+  if (pinch.ids.indexOf(e.pointerId) === -1) return true;
+  var a = activePointers[pinch.ids[0]], b = activePointers[pinch.ids[1]];
+  if (!a || !b) return true;
+  var dist = Math.hypot(a.x - b.x, a.y - b.y);
+  var midX = (a.x + b.x) / 2, midY = (a.y + b.y) / 2;
+  var zoom = PdfCore.pinchZoom(pinch.startZoom, pinch.startDist, dist);
+  pinch.lastZoom = zoom; pinch.lastMidX = midX; pinch.lastMidY = midY;
+  var k = zoom / pinch.startZoom;
+  els['stage'].style.transform =
+    'translate(' + (midX - pinch.startMidX) + 'px,' + (midY - pinch.startMidY) + 'px) scale(' + k + ')';
+  els['zoom-label'].textContent = Math.round(zoom * 100) + '%';
+  return true;
+}
+
+function handleGesturePointerUp(e) {
+  if (pinch && pinch.ids.indexOf(e.pointerId) !== -1) {
+    // 先用抬起前坐标定稿，再清预览、按锚点提交 zoom 并清晰重渲染
+    handleGesturePointerMove(e);
+    var done = pinch;
+    pinch = null;
+    els['stage'].style.transform = '';
+    els['stage'].style.transformOrigin = '';
+    els['stage'].classList.remove('pinching');
+    if (done.anchor) {
+      var wrapRect = els['stage-wrap'].getBoundingClientRect();
+      done.anchor.mx = done.lastMidX - wrapRect.left;
+      done.anchor.my = done.lastMidY - wrapRect.top;
+    }
+    applyZoom(done.lastZoom, done.anchor);
+    // 还按着的另一根手指先忽略，避免松一指后页面突然跳动/误画
+    done.ids.forEach(function (id) { if (id !== e.pointerId) ignoredPointers[id] = true; });
+    unregisterPointer(e);
+    return true;
+  }
+  if (ignoredPointers[e.pointerId]) { unregisterPointer(e); return true; }
+  if (pinch) { unregisterPointer(e); return true; } // 第三指等无关手指
+  return false;
+}
+
+function startPanDrag(e, view) {
+  var now = performance.now();
+  drag = {
+    mode: 'pan', view: view, pageIdx: view ? view.idx : state.current,
+    pointerId: e.pointerId,
+    startX: e.clientX, startY: e.clientY,
+    startScrollLeft: els['stage-wrap'].scrollLeft,
+    startScrollTop: els['stage-wrap'].scrollTop,
+    startTime: now, lastX: e.clientX, lastY: e.clientY, lastTime: now,
+    velX: 0, velY: 0, movedDist: 0
+  };
+}
+
+// 防止 iOS Safari 自身的双指缩放抢手势（viewport 已禁 user-scalable，再兜一层）
+['gesturestart', 'gesturechange', 'gestureend'].forEach(function (type) {
+  document.addEventListener(type, function (e) { e.preventDefault(); }, { passive: false });
+});
 
 function eventUV(e, box) {
   var rect = box.getBoundingClientRect();
@@ -989,7 +1212,13 @@ function eventUV(e, box) {
 }
 
 function onPagePointerDown(e, view) {
-  if (!state.pages.length || drag) return;
+  if (!state.pages.length) return;
+  stopPanInertia();
+  if (ignoredPointers[e.pointerId]) return;
+  registerPointer(e);
+  try { view.el.setPointerCapture(e.pointerId); } catch (err) {}
+  if (startPinchIfReady()) { e.preventDefault(); return; } // 双指：捏合缩放（任意工具）
+  if (drag) { ignoredPointers[e.pointerId] = true; return; } // 非触摸的第二指针不打断
   var spec = state.pages[view.idx];
   if (!spec) return;
   var pos = eventUV(e, view.el);
@@ -998,9 +1227,11 @@ function onPagePointerDown(e, view) {
   if (state.tool === 'pen' || state.tool === 'highlight') {
     state.current = view.idx;
     updateDocbar();
+    var drawHistoryLength = state.history.length;
     pushHistory();
     drag = {
-      mode: 'draw', view: view, pageIdx: view.idx,
+      mode: 'draw', view: view, pageIdx: view.idx, pointerId: e.pointerId,
+      historyLength: drawHistoryLength,
       stroke: {
         type: 'stroke', tool: state.tool,
         color: state.tool === 'highlight' ? state.hlColor : state.penColor,
@@ -1027,7 +1258,12 @@ function onPagePointerDown(e, view) {
       e.preventDefault();
       return;
     }
-    drag = { mode: 'erase', view: view, pageIdx: view.idx, lastU: pos.u, lastV: pos.v, erased: false };
+    drag = {
+      mode: 'erase', view: view, pageIdx: view.idx, pointerId: e.pointerId,
+      lastU: pos.u, lastV: pos.v, erased: false,
+      historyLength: state.history.length,
+      beforeAnnotations: JSON.parse(JSON.stringify(spec.annotations))
+    };
     showEraserCursor(view, pos.u, pos.v);
     eraseSegment(view, pos.u, pos.v, pos.u, pos.v);
     view.el.setPointerCapture(e.pointerId);
@@ -1035,7 +1271,7 @@ function onPagePointerDown(e, view) {
     return;
   }
 
-  // select 模式：点中文字/签名才接管拖动，其余滑动交给滚动
+  // select 模式：点中文字/签名拖批注，其余地方拖页面平移
   if (annEl) {
     var idx = +annEl.dataset.idx;
     var act = e.target.dataset ? e.target.dataset.act : null;
@@ -1054,25 +1290,53 @@ function onPagePointerDown(e, view) {
     updateDocbar();
     buildAnnLayer();
     var ann = spec.annotations[idx];
+    var moveHistoryLength = state.history.length;
     pushHistory();
     drag = {
       mode: act === 'resize' ? 'resize' : 'move',
-      view: view, pageIdx: view.idx,
+      view: view, pageIdx: view.idx, pointerId: e.pointerId,
+      historyLength: moveHistoryLength,
       idx: idx, startU: pos.u, startV: pos.v,
       orig: { u: ann.u, v: ann.v, wFrac: ann.wFrac, hFrac: ann.hFrac },
       moved: false
     };
     view.el.setPointerCapture(e.pointerId);
     e.preventDefault();
-  } else if (state.selectedAnn !== -1) {
-    state.selectedAnn = -1;
-    state.selectedPage = -1;
-    buildAnnLayer();
+  } else {
+    // 移动工具拖页面本身：手动平移（上下左右都能拖，放大后边缘也够得着）
+    if (state.selectedAnn !== -1) {
+      state.selectedAnn = -1;
+      state.selectedPage = -1;
+      buildAnnLayer();
+    }
+    state.current = view.idx;
+    updateDocbar();
+    startPanDrag(e, view);
+    e.preventDefault();
   }
 }
 
 function onPagePointerMove(e, view) {
-  if (!drag || drag.view !== view) return;
+  if (handleGesturePointerMove(e)) { e.preventDefault(); return; }
+  if (!drag || drag.view !== view || e.pointerId !== drag.pointerId) return;
+  if (drag.mode === 'pan') {
+    var now = performance.now();
+    var dt = now - drag.lastTime;
+    if (dt > 0) {
+      // 速度平滑一下，松手惯性不抖
+      drag.velX = drag.velX * 0.7 + ((e.clientX - drag.lastX) / dt) * 0.3;
+      drag.velY = drag.velY * 0.7 + ((e.clientY - drag.lastY) / dt) * 0.3;
+      drag.lastX = e.clientX; drag.lastY = e.clientY; drag.lastTime = now;
+    }
+    drag.movedDist = Math.max(drag.movedDist,
+      Math.hypot(e.clientX - drag.startX, e.clientY - drag.startY));
+    els['stage-wrap'].scrollLeft =
+      PdfCore.panScroll(drag.startScrollLeft, drag.startX, e.clientX);
+    els['stage-wrap'].scrollTop =
+      PdfCore.panScroll(drag.startScrollTop, drag.startY, e.clientY);
+    e.preventDefault();
+    return;
+  }
   var pos = eventUV(e, view.el);
   var spec = state.pages[drag.pageIdx];
   if (!spec) return;
@@ -1104,8 +1368,32 @@ function onPagePointerMove(e, view) {
   e.preventDefault();
 }
 
-function endDrag() {
+function endDrag(e) {
+  if (e && handleGesturePointerUp(e)) return; // 捏合定稿 / 忽略手指抬起
+  if (e) unregisterPointer(e);
   if (!drag) return;
+  if (e && e.pointerId !== drag.pointerId) return;
+  if (drag.mode === 'pan') {
+    var pan = drag;
+    drag = null;
+    var isTap = e && e.type === 'pointerup' &&
+      performance.now() - pan.startTime < 350 && pan.movedDist < 12;
+    if (isTap && pan.view) {
+      // 双击页面在 100% / 200% 间切换（以点按处为锚点）
+      var nowTap = performance.now();
+      if (lastTap && nowTap - lastTap.time < 350 &&
+          Math.hypot(e.clientX - lastTap.x, e.clientY - lastTap.y) < 44 &&
+          lastTap.pageIdx === pan.pageIdx) {
+        lastTap = null;
+        applyZoom(state.zoom < 1.5 ? 2 : 1, anchorAtClient(e.clientX, e.clientY));
+        return;
+      }
+      lastTap = { time: nowTap, x: e.clientX, y: e.clientY, pageIdx: pan.pageIdx };
+    } else if (e && e.type === 'pointerup' && Math.hypot(pan.velX, pan.velY) > 0.08) {
+      startPanInertia(pan.velX, pan.velY);
+    }
+    return;
+  }
   if (drag.mode === 'draw') {
     var spec = state.pages[drag.pageIdx];
     if (spec) spec.annotations.push(drag.stroke);
@@ -1118,6 +1406,36 @@ function endDrag() {
   }
   drag = null;
 }
+
+/* 页面之外的空白处（页间间隙/舞台边距）同样能平移和捏合；
+   落在页盒子上的事件已由页盒子处理，这里跳过避免重复。 */
+function isPageTarget(e) {
+  return !!(e.target && e.target.closest && e.target.closest('.page-box'));
+}
+els['stage-wrap'].addEventListener('pointerdown', function (e) {
+  if (!state.pages.length || isPageTarget(e)) return;
+  stopPanInertia();
+  if (ignoredPointers[e.pointerId]) return;
+  registerPointer(e);
+  try { els['stage-wrap'].setPointerCapture(e.pointerId); } catch (err) {}
+  if (startPinchIfReady()) { e.preventDefault(); return; }
+  if (drag) { ignoredPointers[e.pointerId] = true; return; }
+  startPanDrag(e, null);
+  e.preventDefault();
+});
+els['stage-wrap'].addEventListener('pointermove', function (e) {
+  if (isPageTarget(e) && !pinch) return;
+  if (handleGesturePointerMove(e)) { e.preventDefault(); return; }
+  if (drag && drag.mode === 'pan' && !drag.view && e.pointerId === drag.pointerId) {
+    onPagePointerMove(e, null);
+  }
+});
+['pointerup', 'pointercancel'].forEach(function (type) {
+  els['stage-wrap'].addEventListener(type, function (e) {
+    if (isPageTarget(e) && !pinch && !ignoredPointers[e.pointerId]) return;
+    endDrag(e);
+  });
+});
 
 // 沿拖动轨迹擦除：只去掉橡皮碰到的那一段，笔画会被擦断成几段保留下来
 function eraseSegment(view, u1, v1, u2, v2) {

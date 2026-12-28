@@ -256,6 +256,25 @@ async function makeDoc(pageCount, presetRotationPage) {
   }
   check('书页拉直：照片类内容原样返回', PdfCore.dewarpPage(photo, 800, 1000) === photo);
 
+  // --- 页面手势数学：平移 / 捏合缩放 / 锚点 ---
+  check('平移：手指右拖 40px，scrollLeft 减小 40',
+    PdfCore.panScroll(200, 100, 140) === 160);
+  check('平移：手指上拖 30px，scrollTop 增加 30',
+    PdfCore.panScroll(200, 100, 70) === 230);
+  check('捏合：双指距离翻倍，zoom 1 -> 2',
+    PdfCore.pinchZoom(1, 100, 200) === 2);
+  check('捏合：双指距离减半，zoom 2 -> 1',
+    PdfCore.pinchZoom(2, 200, 100) === 1);
+  check('捏合：zoom 夹在 0.5~4（过大 ' + PdfCore.pinchZoom(3, 100, 400) +
+    ' / 过小 ' + PdfCore.pinchZoom(0.6, 200, 50) + '）',
+    PdfCore.pinchZoom(3, 100, 400) === 4 && PdfCore.pinchZoom(0.6, 200, 50) === 0.5);
+  // 锚点：页在内容坐标 offset=100、宽 800，页内 25% 处要落在视口 200px 处
+  // => scroll = 100 + 0.25*800 - 200 = 100；放大一倍后宽 1600、offset 变 50
+  // => scroll = 50 + 0.25*1600 - 200 = 250，锚点内容位置不变
+  check('锚点缩放：缩放前后中点下内容不动',
+    PdfCore.anchoredScroll(100, 800, 0.25, 200) === 100 &&
+    PdfCore.anchoredScroll(50, 1600, 0.25, 200) === 250);
+
   // 保存样本供人工查看
   fs.writeFileSync(path.join(__dirname, 'sample-output.pdf'), out);
   console.log('sample-output.pdf 已生成，' + out.length + ' 字节');

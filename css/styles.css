@@ -55,7 +55,7 @@ button{font-family:inherit; cursor:pointer}
 }
 
 /* 舞台 */
-#stage-wrap{flex:1; overflow:auto; position:relative; -webkit-overflow-scrolling:touch}
+#stage-wrap{flex:1; overflow:auto; position:relative; -webkit-overflow-scrolling:touch; overscroll-behavior:none; touch-action:none}
 #empty{display:flex; align-items:center; justify-content:center; min-height:100%; padding:24px}
 .empty-card{text-align:center; max-width:340px}
 .empty-star{font-size:44px; color:var(--gold)}
@@ -65,15 +65,21 @@ button{font-family:inherit; cursor:pointer}
 
 #stage{
   display:flex; flex-direction:column; align-items:center; gap:14px;
+  /* width:max-content + min-width:100% + margin auto：页面比视口窄时居中，
+     放大到比视口宽时舞台随页面变宽、左边距归零，左右边缘都能拖到 */
   width:max-content; min-width:100%; margin:0 auto; padding:10px 8px 24px;
+  touch-action:none;
 }
+#stage.pinching{will-change:transform}
 .page-box{
   position:relative; background:#fff; flex:none;
   box-shadow:0 4px 24px rgba(27,42,94,.16); border-radius:4px;
   touch-action:none; user-select:none; -webkit-user-select:none;
 }
-/* 移动工具下在页面上滑动是滚动；画笔/荧光/橡皮下滑动是绘画（touch-action:none） */
-body[data-tool="select"] .page-box{touch-action:auto}
+/* 所有工具都由 JS 接管手势（移动=手动平移、双指=捏合缩放、画笔/橡皮=绘画），
+   touch-action:none 防止 iOS Safari 原生滚动/缩放抢手势 */
+body[data-tool="select"] .page-box{cursor:grab}
+body[data-tool="select"] .page-box:active{cursor:grabbing}
 .pdf-canvas{display:block; border-radius:4px}
 .ink-canvas{position:absolute; inset:0; pointer-events:none}
 .ann-layer{position:absolute; inset:0}
