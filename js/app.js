@@ -31,7 +31,8 @@ var renderToken = 0;
 
 function $(id) { return document.getElementById(id); }
 var els = {};
-['btn-open','btn-pages','btn-export','btn-open-empty','file-input','merge-input',
+['btn-open','btn-pages','btn-export','btn-open-empty','file-input','merge-input','btn-home','btn-scan','btn-scan-empty','scan-input',
+ 'scan-modal','scan-preview','scan-count','btn-scan-rotate','btn-scan-retake','btn-scan-more','btn-scan-cancel','btn-scan-done',
  'empty','stage','page-box','pdf-canvas','ink-canvas','ann-layer','loading',
  'docbar','filename','btn-prev','btn-next','page-indicator',
  'btn-zoom-in','btn-zoom-out','zoom-label','toolbar','tool-options',
@@ -238,6 +239,185 @@ els['btn-merge-confirm'].addEventListener('click', function () {
   pendingMergeFiles = [];
   els['merge-modal'].classList.add('hidden');
   if (chosen.length) mergePdfFiles(chosen);
+});
+
+
+/* ---------- 回首页 ---------- */
+function goHome() {
+  if (!state.pages.length) return;
+  var hasEdits = state.history.length > 0 ||
+    state.pages.some(function (pg) { return pg.annotations.length > 0; });
+  if (hasEdits && !confirm('回到首页？当前文档未导出的编辑会清空。')) return;
+  state.pages = [];
+  state.sources = {};
+  state.current = 0;
+  state.history = [];
+  state.selectedAnn = -1;
+  els['empty'].classList.remove('hidden');
+  els['stage'].classList.add('hidden');
+  els['docbar'].classList.add('hidden');
+  els['filename'].classList.add('hidden');
+  els['toolbar'].classList.add('hidden');
+  els['tool-options'].classList.add('hidden');
+  els['btn-pages'].disabled = true;
+  els['btn-export'].disabled = true;
+  updateUndoBtn();
+}
+els['btn-home'].addEventListener('click', goHome);
+
+/* ---------- 拍照扫描 ----------
+   点扫描打开后置摄像头拍照，照片在本机做扫描增强（彩色/黑白/原图），
+   可连拍多页，最后生成 PDF：没打开文档时新建，正在编辑时追加到当前文档末尾。 */
+var scanPages = [];        // 已确认的扫描页（JPEG dataURL）
+var scanRawCanvas = null;  // 当前照片原图
+var scanRotation = 0;
+var scanMode = 'color';
+var scanCurrentUrl = null;
+
+function startScan() {
+  scanPages = [];
+  els['scan-input'].click();
+}
+els['btn-scan'].addEventListener('click', startScan);
+els['btn-scan-empty'].addEventListener('click', startScan);
+els['btn-scan-retake'].addEventListener('click', function () { els['scan-input'].click(); });
+els['btn-scan-more'].addEventListener('click', function () {
+  if (scanCurrentUrl) scanPages.push(scanCurrentUrl);
+  scanCurrentUrl = null;
+  els['scan-input'].click();
+});
+els['btn-scan-cancel'].addEventListener('click', function () {
+  scanPages = []; scanCurrentUrl = null; scanRawCanvas = null;
+  els['scan-modal'].classList.add('hidden');
+});
+els['btn-scan-rotate'].addEventListener('click', function () {
+  scanRotation = (scanRotation + 90) % 360;
+  renderScanPreview();
+});
+document.querySelectorAll('.scan-mode').forEach(function (b) {
+  b.addEventListener('click', function () {
+    scanMode = b.dataset.scanMode;
+    renderScanPreview();
+  });
+});
+
+els['scan-input'].addEventListener('change', function (e) {
+  var file = e.target.files[0];
+  e.target.value = '';
+  if (!file) {
+    // 取消拍照：如果已经拍了几页，回到预览继续；一张没有就结束
+    if (scanPages.length && !scanCurrentUrl) {
+      scanCurrentUrl = scanPages.pop();
+      els['scan-preview'].src = scanCurrentUrl;
+      updateScanCount();
+      els['scan-modal'].classList.remove('hidden');
+    }
+    return;
+  }
+  loadScanPhoto(file);
+});
+
+async function loadScanPhoto(file) {
+  setLoading(true, '正在处理照片…');
+  try {
+    var bmp;
+    try {
+      bmp = await createImageBitmap(file, { imageOrientation: 'from-image' });
+    } catch (err) {
+      bmp = await createImageBitmap(file);
+    }
+    var maxDim = 1800;
+    var scale = Math.min(1, maxDim / Math.max(bmp.width, bmp.height));
+    scanRawCanvas = document.createElement('canvas');
+    scanRawCanvas.width = Math.round(bmp.width * scale);
+    scanRawCanvas.height = Math.round(bmp.height * scale);
+    scanRawCanvas.getContext('2d').drawImage(bmp, 0, 0, scanRawCanvas.width, scanRawCanvas.height);
+    if (bmp.close) bmp.close();
+    scanRotation = 0;
+    renderScanPreview();
+    els['scan-modal'].classList.remove('hidden');
+  } catch (err) {
+    toast('这张照片读不出来，换一张试试', 4500);
+  } finally {
+    setLoading(false);
+  }
+}
+
+function updateScanCount() {
+  els['scan-count'].textContent = '已拍 ' + scanPages.length + ' 页，正在预览新的一页。' +
+    (state.pages.length ? '完成后会追加到当前文档末尾。' : '完成后生成新的 PDF。');
+  document.querySelectorAll('.scan-mode').forEach(function (b) {
+    b.classList.toggle('active', b.dataset.scanMode === scanMode);
+  });
+}
+
+function renderScanPreview() {
+  if (!scanRawCanvas) return;
+  var src = scanRawCanvas;
+  var swap = scanRotation === 90 || scanRotation === 270;
+  var canvas = document.createElement('canvas');
+  canvas.width = swap ? src.height : src.width;
+  canvas.height = swap ? src.width : src.height;
+  var ctx = canvas.getContext('2d');
+  ctx.translate(canvas.width / 2, canvas.height / 2);
+  ctx.rotate(scanRotation * Math.PI / 180);
+  ctx.drawImage(src, -src.width / 2, -src.height / 2);
+  if (scanMode !== 'original') enhanceScan(ctx, canvas.width, canvas.height, scanMode);
+  scanCurrentUrl = canvas.toDataURL('image/jpeg', 0.88);
+  els['scan-preview'].src = scanCurrentUrl;
+  updateScanCount();
+}
+
+// 扫描增强：拉伸对比让纸面变白、字迹变深。黑白模式再转灰度。
+function enhanceScan(ctx, w, h, mode) {
+  var img = ctx.getImageData(0, 0, w, h);
+  var d = img.data;
+  function stretch(v, lo, hi) {
+    v = (v - lo) * 255 / (hi - lo);
+    return v < 0 ? 0 : v > 255 ? 255 : v;
+  }
+  for (var i = 0; i < d.length; i += 4) {
+    if (mode === 'bw') {
+      var gray = 0.299 * d[i] + 0.587 * d[i + 1] + 0.114 * d[i + 2];
+      var v = stretch(gray, 70, 205);
+      d[i] = d[i + 1] = d[i + 2] = v;
+    } else {
+      d[i] = stretch(d[i], 35, 235);
+      d[i + 1] = stretch(d[i + 1], 35, 235);
+      d[i + 2] = stretch(d[i + 2], 35, 235);
+    }
+  }
+  ctx.putImageData(img, 0, 0);
+}
+
+els['btn-scan-done'].addEventListener('click', async function () {
+  var pages = scanPages.slice();
+  if (scanCurrentUrl) pages.push(scanCurrentUrl);
+  if (!pages.length) return;
+  scanPages = []; scanCurrentUrl = null; scanRawCanvas = null;
+  els['scan-modal'].classList.add('hidden');
+  setLoading(true, '正在生成扫描 PDF…');
+  try {
+    var doc = await PDFLib.PDFDocument.create();
+    for (var i = 0; i < pages.length; i++) {
+      var jpg = await doc.embedJpg(PdfCore.dataUrlToBytes(pages[i]));
+      var landscape = jpg.width > jpg.height;
+      var pw = landscape ? 842 : 595, ph = landscape ? 595 : 842; // A4
+      var page = doc.addPage([pw, ph]);
+      var margin = 24;
+      var fit = Math.min((pw - margin * 2) / jpg.width, (ph - margin * 2) / jpg.height);
+      var dw = jpg.width * fit, dh = jpg.height * fit;
+      page.drawImage(jpg, { x: (pw - dw) / 2, y: (ph - dh) / 2, width: dw, height: dh });
+    }
+    var bytes = await doc.save();
+    var file = new File([bytes], '扫描件.pdf', { type: 'application/pdf' });
+    setLoading(false);
+    if (state.pages.length) mergePdfFiles([file]);
+    else openMain(file);
+  } catch (err) {
+    setLoading(false);
+    toast('生成扫描 PDF 失败：' + (err && err.message ? err.message : '未知错误'), 4500);
+  }
 });
 
 /* ---------- 渲染当前页 ---------- */

@@ -19,9 +19,10 @@
 <body>
 
 <header id="topbar">
-  <div class="brand"><span class="star">★</span> PDF 编辑器</div>
+  <button id="btn-home" class="brand" title="回到首页"><span class="star">★</span> PDF 编辑器</button>
   <div class="top-actions">
     <button id="btn-open" class="btn">打开</button>
+    <button id="btn-scan" class="btn">扫描</button>
     <button id="btn-pages" class="btn" disabled>页面</button>
     <button id="btn-export" class="btn primary" disabled>导出</button>
   </div>
@@ -50,6 +51,7 @@
       <h1>在手机上编辑 PDF</h1>
       <p>批注、荧光笔、加文字、手写签名、合并拆分页面，都可以在这里完成。</p>
       <button id="btn-open-empty" class="btn primary big">选择 PDF 文件</button>
+      <button id="btn-scan-empty" class="btn big">📷 拍照扫描成 PDF</button>
       <p class="privacy">🔒 文件只在你的手机浏览器里处理，不上传任何服务器。</p>
     </div>
   </section>
@@ -121,6 +123,33 @@
   </div>
 </div>
 
+
+<!-- 拍照扫描 -->
+<div id="scan-modal" class="modal hidden">
+  <div class="modal-sheet">
+    <div class="modal-head">
+      <h2>扫描预览</h2>
+      <button class="icon-btn modal-close" data-close="scan-modal">✕</button>
+    </div>
+    <p class="modal-tip" id="scan-count"></p>
+    <img id="scan-preview" alt="扫描预览">
+    <div class="scan-modes">
+      <button class="btn small scan-mode" data-scan-mode="color">彩色增强</button>
+      <button class="btn small scan-mode" data-scan-mode="bw">黑白扫描</button>
+      <button class="btn small scan-mode" data-scan-mode="original">原图</button>
+      <button id="btn-scan-rotate" class="btn small">旋转</button>
+    </div>
+    <div class="modal-actions">
+      <button id="btn-scan-retake" class="btn">重拍这张</button>
+      <button id="btn-scan-more" class="btn">再拍一张</button>
+    </div>
+    <div class="modal-actions">
+      <button id="btn-scan-cancel" class="btn">取消</button>
+      <button id="btn-scan-done" class="btn primary">完成，生成 PDF</button>
+    </div>
+  </div>
+</div>
+
 <!-- 添加文字 -->
 <div id="text-modal" class="modal hidden">
   <div class="modal-sheet">
@@ -162,6 +191,7 @@
 <div id="toast" class="hidden"></div>
 
 <input type="file" id="file-input" accept="application/pdf,.pdf" class="hidden">
+<input type="file" id="scan-input" accept="image/*" capture="environment" class="hidden">
 <input type="file" id="merge-input" accept="application/pdf,.pdf" multiple class="hidden">
 
 <script src="vendor/pdf.min.js"></script>
