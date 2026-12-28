@@ -1035,7 +1035,7 @@ async function exportPages(pages, suffix) {
     try { file = new File([blob], name, { type: 'application/pdf' }); } catch (e) { /* 老浏览器 */ }
     if (file && navigator.canShare && navigator.canShare({ files: [file] })) {
       try {
-        await navigator.share({ files: [file], title: name });
+        await navigator.share({ files: [file] }); // 只分享文件本身，带 title 会让 iOS 多存一份文档
         toast('已分享');
         return;
       } catch (err) {

@@ -1,7 +1,7 @@
 /* Service Worker：缓存全部静态资源，首次打开后可离线使用。
    所有路径均为相对路径，适合 GitHub Pages 子路径部署。
    更新应用时把 CACHE_VERSION 改大一号即可。 */
-var CACHE_VERSION = 'pdf-editor-v7';
+var CACHE_VERSION = 'pdf-editor-v8';
 var ASSETS = [
   './',
   'index.html',
