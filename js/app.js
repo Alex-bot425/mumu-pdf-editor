@@ -6,9 +6,9 @@ pdfjsLib.GlobalWorkerOptions.workerSrc = 'vendor/pdf.worker.min.js';
 var MAX_BYTES = 80 * 1024 * 1024;   // 80MB 硬上限
 var WARN_BYTES = 30 * 1024 * 1024;  // 30MB 提醒
 
-var PEN_COLORS = ['#1b2a5e', '#222222', '#d9534f', '#2470c9', '#2e9e5b', '#e08a00'];
-var HL_COLORS = ['#ffd83d', '#9be15d', '#ff9ecb', '#7fd4ff'];
-var TEXT_COLORS = ['#1b2a5e', '#222222', '#d9534f', '#2470c9'];
+var PEN_COLORS = ['#1b2a5e', '#222222', '#6b7280', '#d9534f', '#e84393', '#f97316', '#b45309', '#2e9e5b', '#0d9488', '#2470c9', '#7c3aed', '#ffffff'];
+var HL_COLORS = ['#ffd83d', '#9be15d', '#ff9ecb', '#7fd4ff', '#ffb347', '#c4b5fd', '#6ee7b7', '#fca5a5'];
+var TEXT_COLORS = ['#1b2a5e', '#222222', '#6b7280', '#d9534f', '#e84393', '#f97316', '#2e9e5b', '#0d9488', '#2470c9', '#7c3aed', '#ffffff'];
 
 var state = {
   sources: {},       // docId -> { bytes, pdfjs, name }
@@ -382,6 +382,19 @@ document.querySelectorAll('#toolbar .tool[data-tool]').forEach(function (b) {
   b.addEventListener('click', function () { setTool(b.dataset.tool); });
 });
 
+
+// 自定义颜色：点彩虹圆圈打开系统取色器，挑任何颜色
+function customColorSwatch(onPick) {
+  var label = document.createElement('label');
+  label.className = 'swatch custom-swatch';
+  label.title = '自定义颜色';
+  var input = document.createElement('input');
+  input.type = 'color';
+  input.addEventListener('input', function () { onPick(input.value); });
+  label.appendChild(input);
+  return label;
+}
+
 function buildColorRow() {
   var colors = state.tool === 'highlight' ? HL_COLORS : PEN_COLORS;
   var current = state.tool === 'highlight' ? state.hlColor : state.penColor;
@@ -397,6 +410,10 @@ function buildColorRow() {
     });
     els['color-row'].appendChild(b);
   });
+  els['color-row'].appendChild(customColorSwatch(function (c) {
+    if (state.tool === 'highlight') state.hlColor = c; else state.penColor = c;
+    els['color-row'].querySelectorAll('.swatch.active').forEach(function (x) { x.classList.remove('active'); });
+  }));
 }
 els['width-range'].addEventListener('input', function (e) {
   if (state.tool === 'eraser') state.eraserLevel = +e.target.value;
@@ -595,6 +612,10 @@ function buildTextColors() {
     b.addEventListener('click', function () { state.textColor = c; buildTextColors(); });
     els['text-colors'].appendChild(b);
   });
+  els['text-colors'].appendChild(customColorSwatch(function (c) {
+    state.textColor = c;
+    els['text-colors'].querySelectorAll('.swatch.active').forEach(function (x) { x.classList.remove('active'); });
+  }));
 }
 els['tool-text'].addEventListener('click', function () {
   if (!state.pages.length) return;

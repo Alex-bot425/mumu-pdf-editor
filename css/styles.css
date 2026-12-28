@@ -94,10 +94,15 @@ button{font-family:inherit; cursor:pointer}
 
 /* 工具选项 + 工具栏 */
 #tool-options{
-  display:flex; align-items:center; gap:16px; padding:8px 16px;
+  display:flex; flex-direction:column; gap:8px; padding:8px 16px;
   background:#fff; border-top:1px solid var(--line);
 }
-#color-row,#text-colors{display:flex; gap:10px}
+#color-row,#text-colors{display:flex; gap:9px; flex-wrap:wrap}
+.custom-swatch{
+  background:conic-gradient(#f00,#ff0,#0f0,#0ff,#00f,#f0f,#f00);
+  display:inline-block; cursor:pointer; overflow:hidden; flex:none;
+}
+.custom-swatch input{opacity:0; width:100%; height:100%; padding:0; border:0; cursor:pointer}
 .swatch{
   width:28px; height:28px; border-radius:50%; border:2px solid #fff;
   box-shadow:0 0 0 1px var(--line); padding:0;
