@@ -194,6 +194,68 @@ async function makeDoc(pageCount, presetRotationPage) {
   check('文档彩色：红章保留 (R=' + colorData[stampIdx] + ' G=' + colorData[stampIdx + 1] + ')',
     colorData[stampIdx] > colorData[stampIdx + 1] + 50);
 
+  // --- 书页拉直：弯曲文字行校正 / 平直与非文字不扭曲（合成场景） ---
+  // 双栏文字条纹，整行按 warp(x) 垂直弯曲（正弦 + 倾斜），模拟书放不平
+  function makeTextPage(w, h, warpFn) {
+    const rgba = new Uint8ClampedArray(w * h * 4);
+    for (let i = 0; i < w * h; i++) {
+      rgba[i * 4] = rgba[i * 4 + 1] = rgba[i * 4 + 2] = 255; rgba[i * 4 + 3] = 255;
+    }
+    for (let lineY = 60; lineY < h - 60; lineY += 46) {
+      for (let x = 60; x < w - 60; x++) {
+        if (x > w / 2 - 30 && x < w / 2 + 30) continue; // 栏间空白
+        if (x % 18 >= 12) continue; // 字间空白
+        const cy = Math.round(lineY + warpFn(x));
+        for (let y = cy; y < cy + 9; y++) {
+          const i = (y * w + x) * 4;
+          rgba[i] = rgba[i + 1] = rgba[i + 2] = 20;
+        }
+      }
+    }
+    return rgba;
+  }
+  // 行投影集中度：文字行越水平，墨迹越集中在少数行，值越大
+  function rowConcentration(rgba, w, h) {
+    const prof = new Float64Array(h);
+    let totalInk = 0;
+    for (let y = 0; y < h; y++) {
+      for (let x = 0; x < w; x++) {
+        if (rgba[(y * w + x) * 4] < 160) { prof[y]++; totalInk++; }
+      }
+    }
+    let sq = 0;
+    for (let y = 0; y < h; y++) sq += prof[y] * prof[y];
+    return sq / (totalInk * totalInk) * h;
+  }
+  function meanAbsDiff(a, b) {
+    let s = 0;
+    for (let i = 0; i < a.length; i += 4) s += Math.abs(a[i] - b[i]);
+    return s / (a.length / 4);
+  }
+  const bentWarp = (x) => 11 * Math.sin(x / 800 * Math.PI * 2) + 9 * (x / 800 - 0.5);
+  const bent = makeTextPage(800, 1000, bentWarp);
+  const bentBefore = rowConcentration(bent, 800, 1000);
+  const straightened = PdfCore.dewarpPage(bent, 800, 1000);
+  const bentAfter = rowConcentration(straightened, 800, 1000);
+  check('书页拉直：弯行校正后行投影更集中 (' + bentBefore.toFixed(2) + ' -> ' + bentAfter.toFixed(2) + ')',
+    straightened !== bent && bentAfter > bentBefore * 1.25);
+  const flat = makeTextPage(800, 1000, () => 0);
+  const flatOut = PdfCore.dewarpPage(flat, 800, 1000);
+  check('书页拉直：平直页基本不变 (平均差 ' + meanAbsDiff(flat, flatOut).toFixed(2) + ')',
+    meanAbsDiff(flat, flatOut) < 1);
+  const blank = new Uint8ClampedArray(800 * 1000 * 4).fill(255);
+  check('书页拉直：空白页原样返回', PdfCore.dewarpPage(blank, 800, 1000) === blank);
+  // 照片类：平滑渐变 + 大色块，无文字行节奏，应原样返回不扭曲
+  const photo = new Uint8ClampedArray(800 * 1000 * 4);
+  for (let y = 0; y < 1000; y++) {
+    for (let x = 0; x < 800; x++) {
+      const i = (y * 800 + x) * 4;
+      const v = 90 + 120 * (x / 800) + 40 * Math.sin(y / 180);
+      photo[i] = v; photo[i + 1] = v * 0.85; photo[i + 2] = v * 0.7; photo[i + 3] = 255;
+    }
+  }
+  check('书页拉直：照片类内容原样返回', PdfCore.dewarpPage(photo, 800, 1000) === photo);
+
   // 保存样本供人工查看
   fs.writeFileSync(path.join(__dirname, 'sample-output.pdf'), out);
   console.log('sample-output.pdf 已生成，' + out.length + ' 字节');

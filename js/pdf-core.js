@@ -776,7 +776,322 @@
     return { data: out, width: outW, height: outH };
   }
 
-  var api = { buildPdf: buildPdf, displayToPdf: displayToPdf, hexToRgb: hexToRgb, dataUrlToBytes: dataUrlToBytes, eraseStrokePoints: eraseStrokePoints, enhanceScanPixels: enhanceScanPixels, detectDocumentQuad: detectDocumentQuad, warpPerspective: warpPerspective };
+  /*
+   * 书页拉直：dewarpPage(data, w, h)
+   * 书放不平时文字行会弯曲/倾斜。把页面切成约 10x12 的瓦片，每瓦片算墨迹行投影，
+   * 同一行相邻瓦片投影互相关求垂直位移增量，沿列累积成校正场 dy（中值平滑去噪），
+   * 双线性放大到全图后重映射 out(x,y) = src(x, y-dy(x,y))，把弯行拉成水平行。
+   * dy 为校正量：文字在某处下移 delta 时 dy 累积 -delta，故采样 y-dy 才能拉直
+   * （符号已用合成弯行图与实拍书页验证，反号会更弯）。
+   * 估计在降采样小图上做两遍（第二遍估残差，场相加后只重映射一次全图，避免二次模糊）。
+   * 稳健性：无文字/墨迹太少或太多/行周期不明显/相关置信低/校正幅度过小（平坦文档）
+   * 时原样返回 data（同一引用），不扭曲图片类内容；dy 封顶短边 4%，边缘钳制采样不留黑边。
+   * 有校正时返回新的 Uint8ClampedArray，尺寸不变。
+   */
+  function dewarpPage(data, w, h) {
+    if (!data || !w || !h || w < 160 || h < 160 || data.length < w * h * 4) return data;
+
+    // ---- 降采样灰度（估计用，长边约 900 足够，2400 原图不全图估场）----
+    var ew = Math.min(w, 900);
+    var eh = Math.max(2, Math.round(h * ew / w));
+    if (eh > 1400) { ew = Math.max(2, Math.round(w * 1400 / h)); eh = 1400; }
+    var gray = new Float32Array(ew * eh);
+    for (var ey = 0; ey < eh; ey++) {
+      var sy0 = Math.floor(ey * h / eh), sy1 = Math.max(sy0 + 1, Math.floor((ey + 1) * h / eh));
+      for (var ex = 0; ex < ew; ex++) {
+        var sx0 = Math.floor(ex * w / ew), sx1 = Math.max(sx0 + 1, Math.floor((ex + 1) * w / ew));
+        var sum = 0, cnt = 0;
+        for (var yy = sy0; yy < sy1; yy += 2) {
+          var rowOff = yy * w;
+          for (var xx = sx0; xx < sx1; xx += 2) {
+            var p = (rowOff + xx) * 4;
+            sum += 0.299 * data[p] + 0.587 * data[p + 1] + 0.114 * data[p + 2];
+            cnt++;
+          }
+        }
+        gray[ey * ew + ex] = sum / cnt;
+      }
+    }
+
+    // ---- Otsu 阈值分墨迹；墨迹占比异常（空白/照片/大面积色块）直接放弃 ----
+    var hist = new Float64Array(256);
+    for (var hi = 0; hi < gray.length; hi++) hist[Math.max(0, Math.min(255, Math.round(gray[hi])))]++;
+    var total = gray.length, sumAll = 0;
+    for (var hb = 0; hb < 256; hb++) sumAll += hb * hist[hb];
+    var sumB = 0, wB = 0, bestVar = -1, thr = 160;
+    for (var ht = 0; ht < 256; ht++) {
+      wB += hist[ht];
+      if (!wB) continue;
+      var wF = total - wB;
+      if (!wF) break;
+      sumB += ht * hist[ht];
+      var mB = sumB / wB, mF = (sumAll - sumB) / wF;
+      var between = wB * wF * (mB - mF) * (mB - mF);
+      if (between > bestVar) { bestVar = between; thr = ht; }
+    }
+    var inkCount = 0;
+    for (var ii = 0; ii < gray.length; ii++) if (gray[ii] <= thr) inkCount++;
+    var inkFrac = inkCount / total;
+    if (inkFrac < 0.004 || inkFrac > 0.40) return data;
+
+    // ---- 文字行周期性检查：整图行投影自相关有明显峰才像文字页，照片类内容放弃 ----
+    var rowProf = new Float64Array(eh);
+    for (var ry = 0; ry < eh; ry++) {
+      var rSum = 0, rOff = ry * ew;
+      for (var rx = 0; rx < ew; rx++) if (gray[rOff + rx] <= thr) rSum++;
+      rowProf[ry] = rSum;
+    }
+    var rpMean = 0;
+    for (var rm = 0; rm < eh; rm++) rpMean += rowProf[rm];
+    rpMean /= eh;
+    var rpVar = 0;
+    for (var rv = 0; rv < eh; rv++) { rowProf[rv] -= rpMean; rpVar += rowProf[rv] * rowProf[rv]; }
+    if (rpVar <= 0) return data;
+    var bestAuto = 0;
+    var lagMax = Math.min(80, Math.floor(eh / 6));
+    for (var lag = 8; lag <= lagMax; lag++) {
+      var ac = 0;
+      for (var ay = 0; ay + lag < eh; ay++) ac += rowProf[ay] * rowProf[ay + lag];
+      ac /= rpVar;
+      if (ac > bestAuto) bestAuto = ac;
+    }
+    if (bestAuto < 0.12) return data; // 没有一行行文字的节奏，不拉直
+
+    var cols = Math.max(6, Math.min(12, Math.round(ew / 90)));
+    var rows = Math.max(6, Math.min(14, Math.round(eh / 120)));
+
+    // 在小图灰度上估一遍校正场（瓦片网格 rows x cols，单位：小图像素）
+    function estimateField(g) {
+      var tileW = ew / cols, tileH = eh / rows;
+      var maxShift = Math.max(4, Math.round(tileH * 0.13)); // 约 ±16px（911 宽书页量级）
+      var minInk = tileW * tileH * 0.003; // 低墨量瓦片不参与互相关
+      var profs = [], inkTile = [];
+      for (var r = 0; r < rows; r++) {
+        var y0 = Math.floor(r * tileH), y1 = Math.floor((r + 1) * tileH);
+        for (var c = 0; c < cols; c++) {
+          var x0 = Math.floor(c * tileW), x1 = Math.floor((c + 1) * tileW);
+          var prof = new Float64Array(y1 - y0);
+          var ink = 0;
+          for (var ty = y0; ty < y1; ty++) {
+            var tOff = ty * ew, lineInk = 0;
+            for (var tx = x0; tx < x1; tx++) if (g[tOff + tx] <= thr) lineInk++;
+            prof[ty - y0] = lineInk;
+            ink += lineInk;
+          }
+          // 投影平滑 [1,2,3,2,1]/9，互相关峰更稳
+          var sm = new Float64Array(prof.length);
+          for (var sy = 0; sy < prof.length; sy++) {
+            var acc = 0, wsum = 0;
+            var kern = [1, 2, 3, 2, 1];
+            for (var k = -2; k <= 2; k++) {
+              var idx = Math.max(0, Math.min(prof.length - 1, sy + k));
+              acc += prof[idx] * kern[k + 2];
+              wsum += kern[k + 2];
+            }
+            sm[sy] = acc / wsum;
+          }
+          // 去均值，避免直流分量让零位移永远最高
+          var mean = 0;
+          for (var mi = 0; mi < sm.length; mi++) mean += sm[mi];
+          mean /= sm.length;
+          for (var mj = 0; mj < sm.length; mj++) sm[mj] -= mean;
+          profs.push(sm);
+          inkTile.push(ink);
+        }
+      }
+      // 相邻瓦片互相关求位移增量：右瓦片文字下移 delta 时，
+      // score(s)=Σ a[y]*b[y+s] 在 s=delta 处最大；校正量增量取 -delta。
+      var inc = new Float64Array(rows * cols);   // inc[r*cols+c]：c-1 -> c 的校正增量
+      var valid = new Uint8Array(rows * cols);
+      var confs = [];
+      var validCount = 0;
+      for (var r2 = 0; r2 < rows; r2++) {
+        for (var c2 = 1; c2 < cols; c2++) {
+          var ia = r2 * cols + c2 - 1, ib = r2 * cols + c2;
+          if (inkTile[ia] < minInk || inkTile[ib] < minInk) continue;
+          var a = profs[ia], b = profs[ib];
+          var len = Math.min(a.length, b.length);
+          var scores = new Float64Array(2 * maxShift + 1);
+          var bestScore = -Infinity, bestShift = 0;
+          for (var s = -maxShift; s <= maxShift; s++) {
+            var start = Math.max(0, -s), end = Math.min(len, len - s);
+            var dot = 0, na = 0, nb = 0;
+            for (var t = start; t < end; t++) {
+              dot += a[t] * b[t + s];
+              na += a[t] * a[t];
+              nb += b[t + s] * b[t + s];
+            }
+            var score = dot / (Math.sqrt(na * nb) + 1e-9);
+            scores[s + maxShift] = score;
+            if (score > bestScore) { bestScore = score; bestShift = s; }
+          }
+          if (bestScore < 0.30) continue; // 置信太低，这条增量不可信
+          // 抛物线插值求亚像素位移
+          var sub = 0;
+          if (bestShift > -maxShift && bestShift < maxShift) {
+            var ym = scores[bestShift - 1 + maxShift];
+            var y0s = scores[bestShift + maxShift];
+            var yp = scores[bestShift + 1 + maxShift];
+            var den = ym - 2 * y0s + yp;
+            if (den !== 0) sub = Math.max(-1, Math.min(1, 0.5 * (ym - yp) / den));
+          }
+          inc[ib] = -(bestShift + sub);
+          valid[ib] = 1;
+          confs.push(bestScore);
+          validCount++;
+        }
+      }
+      // 无效增量用同列界上下最近的有效增量填补（空白栏/页眉页脚不打断校正场）
+      for (var c3 = 1; c3 < cols; c3++) {
+        for (var r3 = 0; r3 < rows; r3++) {
+          if (valid[r3 * cols + c3]) continue;
+          var filled = 0;
+          for (var d = 1; d < rows && !filled; d++) {
+            if (r3 - d >= 0 && valid[(r3 - d) * cols + c3]) { inc[r3 * cols + c3] = inc[(r3 - d) * cols + c3]; filled = 1; }
+            else if (r3 + d < rows && valid[(r3 + d) * cols + c3]) { inc[r3 * cols + c3] = inc[(r3 + d) * cols + c3]; filled = 1; }
+          }
+        }
+      }
+      // 沿列累积成校正场
+      var field = new Float64Array(rows * cols);
+      for (var r4 = 0; r4 < rows; r4++) {
+        var acc2 = 0;
+        for (var c4 = 1; c4 < cols; c4++) {
+          acc2 += inc[r4 * cols + c4];
+          field[r4 * cols + c4] = acc2;
+        }
+      }
+      confs.sort(function (p, q) { return p - q; });
+      return {
+        field: field,
+        validFrac: validCount / (rows * (cols - 1)),
+        medConf: confs.length ? confs[Math.floor(confs.length / 2)] : 0
+      };
+    }
+
+    // 校正场平滑：3x3 中值数遍去毛刺 + 盒模糊，场要连续才不会把字撕裂
+    function smoothField(f) {
+      var cur = f;
+      for (var pass = 0; pass < 3; pass++) {
+        var next = new Float64Array(cur.length);
+        for (var r = 0; r < rows; r++) {
+          for (var c = 0; c < cols; c++) {
+            var vals = [];
+            for (var dr = -1; dr <= 1; dr++) {
+              for (var dc = -1; dc <= 1; dc++) {
+                var rr = Math.max(0, Math.min(rows - 1, r + dr));
+                var cc = Math.max(0, Math.min(cols - 1, c + dc));
+                vals.push(cur[rr * cols + cc]);
+              }
+            }
+            vals.sort(function (p, q) { return p - q; });
+            next[r * cols + c] = vals[4];
+          }
+        }
+        cur = next;
+      }
+      for (var pass2 = 0; pass2 < 2; pass2++) {
+        var next2 = new Float64Array(cur.length);
+        for (var r2 = 0; r2 < rows; r2++) {
+          for (var c2 = 0; c2 < cols; c2++) {
+            var sum = 0;
+            for (var dr2 = -1; dr2 <= 1; dr2++) {
+              for (var dc2 = -1; dc2 <= 1; dc2++) {
+                var rr2 = Math.max(0, Math.min(rows - 1, r2 + dr2));
+                var cc2 = Math.max(0, Math.min(cols - 1, c2 + dc2));
+                sum += cur[rr2 * cols + cc2];
+              }
+            }
+            next2[r2 * cols + c2] = sum / 9;
+          }
+        }
+        cur = next2;
+      }
+      return cur;
+    }
+
+    // 按校正场重映射小图灰度（第二遍估残差用），采样 y-dy、边缘钳制
+    function remapGray(g, field) {
+      var out = new Float32Array(ew * eh);
+      for (var y = 0; y < eh; y++) {
+        var fy = (y + 0.5) / eh * rows - 0.5;
+        var r0 = Math.max(0, Math.min(rows - 1, Math.floor(fy)));
+        var r1 = Math.min(rows - 1, r0 + 1);
+        var ty = Math.max(0, Math.min(1, fy - Math.floor(fy)));
+        for (var x = 0; x < ew; x++) {
+          var fx = (x + 0.5) / ew * cols - 0.5;
+          var c0 = Math.max(0, Math.min(cols - 1, Math.floor(fx)));
+          var c1 = Math.min(cols - 1, c0 + 1);
+          var tx = Math.max(0, Math.min(1, fx - Math.floor(fx)));
+          var top = field[r0 * cols + c0] * (1 - tx) + field[r0 * cols + c1] * tx;
+          var bot = field[r1 * cols + c0] * (1 - tx) + field[r1 * cols + c1] * tx;
+          var dy = top * (1 - ty) + bot * ty;
+          var sy = Math.max(0, Math.min(eh - 1, y - dy));
+          var yi = Math.floor(sy), yi1 = Math.min(eh - 1, yi + 1), fy2 = sy - yi;
+          out[y * ew + x] = g[yi * ew + x] * (1 - fy2) + g[yi1 * ew + x] * fy2;
+        }
+      }
+      return out;
+    }
+
+    var est1 = estimateField(gray);
+    if (est1.validFrac < 0.30 || est1.medConf < 0.30) return data;
+    var field = smoothField(est1.field);
+    // 第二遍：校正小图后估残差，场相加（只重映射一次全图，避免二次模糊）
+    var est2 = estimateField(remapGray(gray, field));
+    if (est2.validFrac >= 0.30 && est2.medConf >= 0.30) {
+      var field2 = smoothField(est2.field);
+      for (var fi = 0; fi < field.length; fi++) field[fi] += field2[fi];
+      field = smoothField(field);
+    }
+    // 去整体偏移（整页不上下漂移）并封顶：校正幅度上限短边 4%
+    var sorted = Array.prototype.slice.call(field).sort(function (p, q) { return p - q; });
+    var median = sorted[Math.floor(sorted.length / 2)];
+    var cap = 0.04 * Math.min(ew, eh);
+    var fMin = Infinity, fMax = -Infinity;
+    for (var fj = 0; fj < field.length; fj++) {
+      field[fj] = Math.max(-cap, Math.min(cap, field[fj] - median));
+      if (field[fj] < fMin) fMin = field[fj];
+      if (field[fj] > fMax) fMax = field[fj];
+    }
+    if (fMax - fMin < 2) return data; // 本来就平（或弯曲可忽略），不扭曲
+
+    // ---- 全图重映射：dy 双线性放大（换算到原图纵向像素），垂直双线性采样 ----
+    var dyScale = h / eh;
+    var out = new Uint8ClampedArray(data.length);
+    var xC0 = new Int32Array(w), xC1 = new Int32Array(w), xTx = new Float32Array(w);
+    for (var px = 0; px < w; px++) {
+      var fx2 = (px + 0.5) / w * cols - 0.5;
+      xC0[px] = Math.max(0, Math.min(cols - 1, Math.floor(fx2)));
+      xC1[px] = Math.min(cols - 1, xC0[px] + 1);
+      xTx[px] = Math.max(0, Math.min(1, fx2 - Math.floor(fx2)));
+    }
+    var colVals = new Float64Array(cols);
+    for (var py = 0; py < h; py++) {
+      var fy3 = (py + 0.5) / h * rows - 0.5;
+      var rr0 = Math.max(0, Math.min(rows - 1, Math.floor(fy3)));
+      var rr1 = Math.min(rows - 1, rr0 + 1);
+      var ty3 = Math.max(0, Math.min(1, fy3 - Math.floor(fy3)));
+      for (var cc3 = 0; cc3 < cols; cc3++) {
+        colVals[cc3] = (field[rr0 * cols + cc3] * (1 - ty3) +
+                        field[rr1 * cols + cc3] * ty3) * dyScale;
+      }
+      var oRow = py * w;
+      for (var qx = 0; qx < w; qx++) {
+        var dyv = colVals[xC0[qx]] * (1 - xTx[qx]) + colVals[xC1[qx]] * xTx[qx];
+        var sy3 = Math.max(0, Math.min(h - 1, py - dyv));
+        var yi3 = Math.floor(sy3), yi4 = Math.min(h - 1, yi3 + 1), fy4 = sy3 - yi3;
+        var oIdx = (oRow + qx) * 4;
+        var iA = (yi3 * w + qx) * 4, iB = (yi4 * w + qx) * 4;
+        for (var ch = 0; ch < 4; ch++) {
+          out[oIdx + ch] = data[iA + ch] * (1 - fy4) + data[iB + ch] * fy4;
+        }
+      }
+    }
+    return out;
+  }
+
+  var api = { buildPdf: buildPdf, displayToPdf: displayToPdf, hexToRgb: hexToRgb, dataUrlToBytes: dataUrlToBytes, eraseStrokePoints: eraseStrokePoints, enhanceScanPixels: enhanceScanPixels, detectDocumentQuad: detectDocumentQuad, warpPerspective: warpPerspective, dewarpPage: dewarpPage };
   if (typeof module !== 'undefined' && module.exports) module.exports = api;
   global.PdfCore = api;
 })(typeof window !== 'undefined' ? window : globalThis);

@@ -222,4 +222,4 @@ body[data-tool="select"] .page-box{touch-action:auto}
   content:''; position:absolute; left:50%; top:50%; width:8px; height:8px;
   border-radius:50%; background:var(--navy); transform:translate(-50%,-50%);
 }
-#btn-scan-manual.active{background:var(--navy); color:#fff}
+#btn-scan-manual.active,#btn-scan-dewarp.active{background:var(--navy); color:#fff}

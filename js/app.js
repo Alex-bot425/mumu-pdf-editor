@@ -36,7 +36,7 @@ var docSeq = 0;
 function $(id) { return document.getElementById(id); }
 var els = {};
 ['btn-open','btn-pages','btn-export','btn-open-empty','file-input','merge-input','btn-home','btn-scan','btn-scan-empty','scan-input',
- 'scan-modal','scan-preview','scan-count','btn-scan-rotate','btn-scan-crop','btn-scan-manual','btn-scan-retake','btn-scan-more','btn-scan-cancel','btn-scan-done',
+ 'scan-modal','scan-preview','scan-count','btn-scan-rotate','btn-scan-crop','btn-scan-manual','btn-scan-dewarp','btn-scan-retake','btn-scan-more','btn-scan-cancel','btn-scan-done',
  'scan-crop-editor','scan-crop-stage','scan-crop-img','scan-crop-poly','btn-scan-crop-clear','btn-scan-crop-cancel','btn-scan-crop-done',
  'empty','stage','loading','btn-viewmode',
  'docbar','filename','btn-prev','btn-next','page-indicator',
@@ -287,6 +287,7 @@ var scanRawCanvas = null;  // 当前照片原图
 var scanRotation = 0;
 var scanMode = 'bw';       // 默认强黑白：纯白底、纯黑字，像专业扫描仪
 var scanAutoCrop = true;   // 自动找纸边+透视拉正，默认开
+var scanDewarp = true;     // 书页拉直（弯曲文字行校正成水平），默认开，与裁边开关独立
 var scanManualQuad = null; // 手动裁边四角（归一化），优先于自动检测；新照片重置
 var scanCurrentUrl = null;
 // 纸边检测缓存：同一张照片同一旋转角只检测一次，切换模式不重复算
@@ -320,6 +321,10 @@ els['btn-scan-rotate'].addEventListener('click', function () {
 });
 els['btn-scan-crop'].addEventListener('click', function () {
   scanAutoCrop = !scanAutoCrop;
+  renderScanPreview();
+});
+els['btn-scan-dewarp'].addEventListener('click', function () {
+  scanDewarp = !scanDewarp;
   renderScanPreview();
 });
 document.querySelectorAll('.scan-mode').forEach(function (b) {
@@ -383,6 +388,8 @@ function updateScanCount() {
   els['btn-scan-crop'].classList.toggle('active', scanAutoCrop);
   els['btn-scan-manual'].textContent = scanManualQuad ? '手动裁边 ✓' : '手动裁边';
   els['btn-scan-manual'].classList.toggle('active', !!scanManualQuad);
+  els['btn-scan-dewarp'].textContent = '书页拉直：' + (scanDewarp ? '开' : '关');
+  els['btn-scan-dewarp'].classList.toggle('active', scanDewarp);
 }
 
 // 在缩小图（宽约 400）上检测纸边四角，检测不到返回 null 用整图。结果按照片+旋转角缓存。
@@ -451,6 +458,16 @@ function renderScanPreview() {
         ctx = canvas.getContext('2d');
       }
     } catch (err) { /* 拉正失败就用整图 */ }
+  }
+  // 书页拉直：裁边拉正后、增强前应用，原图模式也拉直；平坦/非文字页内部会自动放弃
+  if (scanDewarp) {
+    try {
+      var dwImg = ctx.getImageData(0, 0, canvas.width, canvas.height);
+      var straight = PdfCore.dewarpPage(dwImg.data, canvas.width, canvas.height);
+      if (straight !== dwImg.data) {
+        ctx.putImageData(new ImageData(straight, canvas.width, canvas.height), 0, 0);
+      }
+    } catch (err) { /* 拉直失败就用原图继续 */ }
   }
   if (scanMode !== 'original') enhanceScan(ctx, canvas.width, canvas.height, scanMode);
   scanCurrentUrl = canvas.toDataURL('image/jpeg', 0.92);
