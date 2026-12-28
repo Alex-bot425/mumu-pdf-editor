@@ -890,6 +890,25 @@ function drawInk(view, previewStroke) {
   ctx.globalAlpha = 1;
 }
 
+// 批注元素定位：buildAnnLayer 与拖动中直接改样式共用同一公式
+function positionAnnEl(el, ann) {
+  el.style.left = (ann.u * 100) + '%';
+  el.style.top = (ann.v * 100) + '%';
+  el.style.width = (ann.wFrac * 100) + '%';
+  el.style.height = (ann.hFrac * 100) + '%';
+}
+
+// 只切换选中态（虚线框/删除按钮/缩放手柄靠 .selected 显示），不重建 DOM。
+// iOS Safari 上手指下的元素被移除会丢 pointer 事件，拖动全程不能换节点。
+function refreshAnnSelection() {
+  pageViews.forEach(function (view) {
+    Array.prototype.forEach.call(view.annLayer.children, function (el) {
+      var selected = +el.dataset.idx === state.selectedAnn && view.idx === state.selectedPage;
+      el.classList.toggle('selected', selected);
+    });
+  });
+}
+
 // 不传 view 时重建所有页的批注层（切换工具/清除选中时用）
 function buildAnnLayer(view) {
   if (!view) { pageViews.forEach(buildAnnLayer); return; }
@@ -902,10 +921,7 @@ function buildAnnLayer(view) {
     var div = document.createElement('div');
     var selected = idx === state.selectedAnn && view.idx === state.selectedPage;
     div.className = 'ann-img' + (selected ? ' selected' : '');
-    div.style.left = (ann.u * 100) + '%';
-    div.style.top = (ann.v * 100) + '%';
-    div.style.width = (ann.wFrac * 100) + '%';
-    div.style.height = (ann.hFrac * 100) + '%';
+    positionAnnEl(div, ann);
     div.dataset.idx = idx;
     var img = document.createElement('img');
     img.src = ann.dataUrl;
@@ -1271,8 +1287,10 @@ function cancelDragForPinch() {
     drag.view.cursor.classList.add('hidden');
   } else if ((drag.mode === 'move' || drag.mode === 'resize') && spec) {
     var ann = spec.annotations[drag.idx];
-    if (ann) { ann.u = drag.orig.u; ann.v = drag.orig.v; ann.wFrac = drag.orig.wFrac; ann.hFrac = drag.orig.hFrac; }
-    buildAnnLayer(drag.view);
+    if (ann) {
+      ann.u = drag.orig.u; ann.v = drag.orig.v; ann.wFrac = drag.orig.wFrac; ann.hFrac = drag.orig.hFrac;
+      if (drag.el) positionAnnEl(drag.el, ann); else buildAnnLayer(drag.view);
+    }
   }
   if (typeof drag.historyLength === 'number') {
     while (state.history.length > drag.historyLength) state.history.pop();
@@ -1454,13 +1472,13 @@ function onPagePointerDown(e, view) {
     state.selectedAnn = idx;
     state.selectedPage = view.idx;
     updateDocbar();
-    buildAnnLayer();
+    refreshAnnSelection(); // 只切选中态，不重建手指下的元素（iOS 会丢 pointer 事件）
     var ann = spec.annotations[idx];
     var moveHistoryLength = state.history.length;
     pushHistory();
     drag = {
       mode: act === 'resize' ? 'resize' : 'move',
-      view: view, pageIdx: view.idx, pointerId: e.pointerId,
+      view: view, pageIdx: view.idx, pointerId: e.pointerId, el: annEl,
       historyLength: moveHistoryLength,
       idx: idx, startU: pos.u, startV: pos.v,
       orig: { u: ann.u, v: ann.v, wFrac: ann.wFrac, hFrac: ann.hFrac },
@@ -1473,7 +1491,7 @@ function onPagePointerDown(e, view) {
     if (state.selectedAnn !== -1) {
       state.selectedAnn = -1;
       state.selectedPage = -1;
-      buildAnnLayer();
+      refreshAnnSelection();
     }
     state.current = view.idx;
     updateDocbar();
@@ -1522,14 +1540,15 @@ function onPagePointerMove(e, view) {
     ann.u = Math.min(1 - ann.wFrac, Math.max(0, drag.orig.u + pos.u - drag.startU));
     ann.v = Math.min(1 - ann.hFrac, Math.max(0, drag.orig.v + pos.v - drag.startV));
     drag.moved = true;
-    buildAnnLayer(view);
+    // 直接改现有元素样式，不重建 DOM，手指下的节点全程不变
+    if (drag.el) positionAnnEl(drag.el, ann); else buildAnnLayer(view);
   } else if (drag.mode === 'resize') {
     var ann2 = spec.annotations[drag.idx];
     var newW = Math.min(1 - ann2.u, Math.max(0.05, drag.orig.wFrac + pos.u - drag.startU));
     ann2.hFrac = newW * view.aspect * ann2.imgAspect;
     ann2.wFrac = newW;
     drag.moved = true;
-    buildAnnLayer(view);
+    if (drag.el) positionAnnEl(drag.el, ann2); else buildAnnLayer(view);
   }
   e.preventDefault();
 }
@@ -1566,9 +1585,12 @@ function endDrag(e) {
     drawInk(drag.view);
   } else if (drag.mode === 'erase') {
     drag.view.cursor.classList.add('hidden');
-  } else if (!drag.moved) {
-    state.history.pop(); // 只是点选，没有真的移动，撤掉刚压入的历史
-    updateUndoBtn();
+  } else if (drag.mode === 'move' || drag.mode === 'resize') {
+    if (!drag.moved) {
+      state.history.pop(); // 只是点选，没有真的移动，撤掉刚压入的历史
+      updateUndoBtn();
+    }
+    buildAnnLayer(drag.view); // 松手后同步一次，拖动全程不重建
   }
   drag = null;
 }
