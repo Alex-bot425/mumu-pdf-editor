@@ -203,6 +203,34 @@
   </div>
 </div>
 
+
+<!-- 自制选色盘（替代系统原生选色器，有明确的确定/取消） -->
+<div id="color-modal" class="modal hidden">
+  <div class="modal-sheet">
+    <div class="modal-head">
+      <h2>选择颜色</h2>
+      <button class="icon-btn" id="btn-color-close" aria-label="取消">✕</button>
+    </div>
+    <div id="color-sv"><div id="color-sv-thumb"></div></div>
+    <input id="color-hue" type="range" min="0" max="360" step="1" value="0" aria-label="色相">
+    <div class="color-preview-row">
+      <div id="color-preview"></div>
+      <span id="color-hex">#000000</span>
+      <button id="btn-color-save" class="btn small">＋ 保存到我的颜色</button>
+    </div>
+    <div class="color-saved-head">
+      <span>我的颜色</span>
+      <button id="btn-color-manage" class="btn small">管理</button>
+    </div>
+    <div id="color-saved"></div>
+    <p class="modal-tip" id="color-saved-tip">点保存的颜色可直接选用；长按（或点「管理」）可删除。</p>
+    <div class="modal-actions">
+      <button id="btn-color-cancel" class="btn">取消</button>
+      <button id="btn-color-confirm" class="btn primary">确定</button>
+    </div>
+  </div>
+</div>
+
 <div id="toast" class="hidden"></div>
 
 <input type="file" id="file-input" accept="application/pdf,.pdf" class="hidden">

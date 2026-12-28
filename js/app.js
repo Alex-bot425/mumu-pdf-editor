@@ -46,6 +46,8 @@ var els = {};
  'merge-modal','merge-list','merge-count','btn-merge-all','btn-merge-none','btn-merge-cancel','btn-merge-confirm',
  'text-modal','text-input','text-colors','text-size','btn-text-confirm',
  'sign-modal','sign-pad','btn-sign-clear','btn-sign-confirm',
+ 'color-modal','color-sv','color-sv-thumb','color-hue','color-preview','color-hex',
+ 'btn-color-save','btn-color-manage','color-saved','btn-color-cancel','btn-color-confirm','btn-color-close',
  'tool-text','tool-sign','tool-undo','stage-wrap'
 ].forEach(function (id) { els[id] = $(id); });
 
@@ -981,17 +983,181 @@ document.querySelectorAll('#toolbar .tool[data-tool]').forEach(function (b) {
 });
 
 
-// 自定义颜色：点彩虹圆圈打开系统取色器，挑任何颜色
-function customColorSwatch(onPick) {
-  var label = document.createElement('label');
-  label.className = 'swatch custom-swatch';
-  label.title = '自定义颜色';
-  var input = document.createElement('input');
-  input.type = 'color';
-  input.addEventListener('input', function () { onPick(input.value); });
-  label.appendChild(input);
-  return label;
+// 自定义颜色：点彩虹圆圈打开应用内自制选色盘（系统原生盘没有确定按钮，保存色也删不掉）
+function customColorSwatch(initialColor, onPick) {
+  var b = document.createElement('button');
+  b.className = 'swatch custom-swatch';
+  b.title = '自定义颜色';
+  b.setAttribute('aria-label', '自定义颜色');
+  b.addEventListener('click', function () { openColorPicker(initialColor, onPick); });
+  return b;
 }
+
+/* ---------- 自制选色盘 ---------- */
+var SAVED_COLORS_KEY = 'pdf-editor-saved-colors';
+var SAVED_COLORS_MAX = 24;
+var colorPick = { h: 0, s: 1, v: 1, onPick: null };
+var colorDeleteMode = false;
+
+function loadSavedColors() {
+  try {
+    var arr = JSON.parse(localStorage.getItem(SAVED_COLORS_KEY) || '[]');
+    if (!Array.isArray(arr)) return [];
+    var seen = {}, out = [];
+    arr.forEach(function (c) {
+      var hex = PdfCore.normalizeHex(c);
+      if (hex && !seen[hex] && out.length < SAVED_COLORS_MAX) { seen[hex] = 1; out.push(hex); }
+    });
+    return out;
+  } catch (e) { return []; }
+}
+var savedColors = loadSavedColors();
+function persistSavedColors() {
+  try { localStorage.setItem(SAVED_COLORS_KEY, JSON.stringify(savedColors)); } catch (e) { /* 存不下就算了 */ }
+}
+function pickerHex() { return PdfCore.hsvToHex(colorPick.h, colorPick.s, colorPick.v); }
+
+function openColorPicker(initialColor, onPick) {
+  var hsv = PdfCore.hexToHsv(PdfCore.normalizeHex(initialColor) || '#1b2a5e');
+  // 灰/黑/白的色相无意义，保留上次色相，拖动时不跳色
+  if (hsv.s > 0.01 && hsv.v > 0.01) colorPick.h = hsv.h;
+  colorPick.s = hsv.s; colorPick.v = hsv.v;
+  colorPick.onPick = onPick;
+  colorDeleteMode = false;
+  renderColorPicker();
+  renderSavedColors();
+  els['color-modal'].classList.remove('hidden');
+}
+function closeColorPicker() {
+  els['color-modal'].classList.add('hidden');
+  colorPick.onPick = null;
+  colorDeleteMode = false;
+}
+function renderColorPicker() {
+  var hueHex = PdfCore.hsvToHex(colorPick.h, 1, 1);
+  els['color-sv'].style.background =
+    'linear-gradient(to top, #000, rgba(0,0,0,0)), linear-gradient(to right, #fff, ' + hueHex + ')';
+  els['color-sv-thumb'].style.left = (colorPick.s * 100) + '%';
+  els['color-sv-thumb'].style.top = ((1 - colorPick.v) * 100) + '%';
+  els['color-sv-thumb'].style.background = pickerHex();
+  els['color-hue'].value = Math.round(colorPick.h);
+  els['color-preview'].style.background = pickerHex();
+  els['color-hex'].textContent = pickerHex();
+  renderSavedActive();
+}
+function renderSavedActive() {
+  var hex = pickerHex();
+  els['color-saved'].querySelectorAll('.saved-color .swatch').forEach(function (b) {
+    b.classList.toggle('active', b.dataset.color === hex);
+  });
+}
+function renderSavedColors() {
+  var wrap = els['color-saved'];
+  wrap.innerHTML = '';
+  wrap.classList.toggle('deleting', colorDeleteMode);
+  els['btn-color-manage'].textContent = colorDeleteMode ? '完成' : '管理';
+  els['btn-color-manage'].style.visibility = savedColors.length ? 'visible' : 'hidden';
+  if (!savedColors.length) {
+    var empty = document.createElement('span');
+    empty.className = 'color-saved-empty';
+    empty.textContent = '还没有保存的颜色，挑好后点上面的「＋ 保存」。';
+    wrap.appendChild(empty);
+    return;
+  }
+  savedColors.forEach(function (hex) {
+    var item = document.createElement('div');
+    item.className = 'saved-color';
+    var b = document.createElement('button');
+    b.className = 'swatch';
+    b.style.background = hex;
+    b.dataset.color = hex;
+    b.setAttribute('aria-label', '我的颜色 ' + hex);
+    var longPressed = false, timer = null;
+    b.addEventListener('pointerdown', function () {
+      longPressed = false;
+      timer = setTimeout(function () {
+        longPressed = true;
+        if (!colorDeleteMode) { colorDeleteMode = true; renderSavedColors(); }
+      }, 550);
+    });
+    ['pointerup', 'pointerleave', 'pointercancel'].forEach(function (ev) {
+      b.addEventListener(ev, function () { if (timer) { clearTimeout(timer); timer = null; } });
+    });
+    b.addEventListener('click', function () {
+      if (longPressed) { longPressed = false; return; } // 长按进删除态，这次点击不选色
+      if (colorDeleteMode) return;
+      var hsv = PdfCore.hexToHsv(hex);
+      if (hsv.s > 0.01 && hsv.v > 0.01) colorPick.h = hsv.h;
+      colorPick.s = hsv.s; colorPick.v = hsv.v;
+      renderColorPicker();
+    });
+    var del = document.createElement('button');
+    del.className = 'saved-del';
+    del.textContent = '×';
+    del.setAttribute('aria-label', '删除颜色 ' + hex);
+    del.addEventListener('click', function () {
+      savedColors = savedColors.filter(function (c) { return c !== hex; });
+      persistSavedColors();
+      if (!savedColors.length) colorDeleteMode = false;
+      renderSavedColors();
+      toast('已删除这个颜色');
+    });
+    item.appendChild(b);
+    item.appendChild(del);
+    wrap.appendChild(item);
+  });
+  renderSavedActive();
+}
+
+// SV 取色区拖动
+(function () {
+  var dragging = false;
+  function pickFromEvent(e) {
+    var rect = els['color-sv'].getBoundingClientRect();
+    var x = (e.clientX - rect.left) / rect.width;
+    var y = (e.clientY - rect.top) / rect.height;
+    colorPick.s = Math.max(0, Math.min(1, x));
+    colorPick.v = Math.max(0, Math.min(1, 1 - y));
+    renderColorPicker();
+  }
+  els['color-sv'].addEventListener('pointerdown', function (e) {
+    dragging = true;
+    try { els['color-sv'].setPointerCapture(e.pointerId); } catch (err) { /* 忽略 */ }
+    pickFromEvent(e);
+    e.preventDefault();
+  });
+  els['color-sv'].addEventListener('pointermove', function (e) { if (dragging) pickFromEvent(e); });
+  ['pointerup', 'pointercancel'].forEach(function (ev) {
+    els['color-sv'].addEventListener(ev, function () { dragging = false; });
+  });
+})();
+els['color-hue'].addEventListener('input', function (e) {
+  colorPick.h = +e.target.value;
+  renderColorPicker();
+});
+els['btn-color-save'].addEventListener('click', function () {
+  var hex = pickerHex();
+  if (savedColors.indexOf(hex) >= 0) { toast('这个颜色已经保存过了'); return; }
+  if (savedColors.length >= SAVED_COLORS_MAX) { toast('我的颜色最多保存 ' + SAVED_COLORS_MAX + ' 个，先删掉一些吧'); return; }
+  savedColors.unshift(hex);
+  persistSavedColors();
+  renderSavedColors();
+  toast('已保存到我的颜色');
+});
+els['btn-color-manage'].addEventListener('click', function () {
+  colorDeleteMode = !colorDeleteMode;
+  renderSavedColors();
+});
+els['btn-color-confirm'].addEventListener('click', function () {
+  var onPick = colorPick.onPick, hex = pickerHex();
+  closeColorPicker();
+  if (onPick) onPick(hex); // 只有点确定才应用
+});
+els['btn-color-cancel'].addEventListener('click', closeColorPicker);
+els['btn-color-close'].addEventListener('click', closeColorPicker);
+els['color-modal'].addEventListener('click', function (e) {
+  if (e.target === els['color-modal']) closeColorPicker(); // 点空白处取消
+});
 
 function buildColorRow() {
   var colors = state.tool === 'highlight' ? HL_COLORS : PEN_COLORS;
@@ -1008,7 +1174,7 @@ function buildColorRow() {
     });
     els['color-row'].appendChild(b);
   });
-  els['color-row'].appendChild(customColorSwatch(function (c) {
+  els['color-row'].appendChild(customColorSwatch(current, function (c) {
     if (state.tool === 'highlight') state.hlColor = c; else state.penColor = c;
     els['color-row'].querySelectorAll('.swatch.active').forEach(function (x) { x.classList.remove('active'); });
   }));
@@ -1475,7 +1641,7 @@ function buildTextColors() {
     b.addEventListener('click', function () { state.textColor = c; buildTextColors(); });
     els['text-colors'].appendChild(b);
   });
-  els['text-colors'].appendChild(customColorSwatch(function (c) {
+  els['text-colors'].appendChild(customColorSwatch(state.textColor, function (c) {
     state.textColor = c;
     els['text-colors'].querySelectorAll('.swatch.active').forEach(function (x) { x.classList.remove('active'); });
   }));

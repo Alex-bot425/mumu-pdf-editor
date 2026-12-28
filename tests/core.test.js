@@ -275,6 +275,22 @@ async function makeDoc(pageCount, presetRotationPage) {
     PdfCore.anchoredScroll(100, 800, 0.25, 200) === 100 &&
     PdfCore.anchoredScroll(50, 1600, 0.25, 200) === 250);
 
+  // --- 颜色转换（自制选色盘）---
+  check('颜色：rgbToHex 基本色', PdfCore.rgbToHex(255, 0, 128) === '#ff0080' &&
+    PdfCore.rgbToHex(0, 0, 0) === '#000000' && PdfCore.rgbToHex(300, -5, 16) === '#ff0010');
+  check('颜色：hsvToHex 红/绿/蓝/白/黑',
+    PdfCore.hsvToHex(0, 1, 1) === '#ff0000' && PdfCore.hsvToHex(120, 1, 1) === '#00ff00' &&
+    PdfCore.hsvToHex(240, 1, 1) === '#0000ff' && PdfCore.hsvToHex(200, 0, 1) === '#ffffff' &&
+    PdfCore.hsvToHex(200, 1, 0) === '#000000');
+  check('颜色：hex->hsv->hex 往返一致', ['#1b2a5e', '#e84393', '#ffd83d', '#0d9488', '#ffffff', '#222222'].every(function (hex) {
+    var hsv = PdfCore.hexToHsv(hex);
+    return PdfCore.hsvToHex(hsv.h, hsv.s, hsv.v) === hex;
+  }));
+  check('颜色：normalizeHex 规范化与拒绝非法',
+    PdfCore.normalizeHex('#AABBCC') === '#aabbcc' && PdfCore.normalizeHex('aabbcc') === '#aabbcc' &&
+    PdfCore.normalizeHex('#abc') === null && PdfCore.normalizeHex('red') === null &&
+    PdfCore.normalizeHex('') === null);
+
   // 保存样本供人工查看
   fs.writeFileSync(path.join(__dirname, 'sample-output.pdf'), out);
   console.log('sample-output.pdf 已生成，' + out.length + ' 字节');

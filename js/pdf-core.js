@@ -1113,7 +1113,54 @@
     return pageOffset + fraction * pageSize - viewportPoint;
   }
 
-  var api = { buildPdf: buildPdf, displayToPdf: displayToPdf, hexToRgb: hexToRgb, dataUrlToBytes: dataUrlToBytes, eraseStrokePoints: eraseStrokePoints, enhanceScanPixels: enhanceScanPixels, detectDocumentQuad: detectDocumentQuad, warpPerspective: warpPerspective, dewarpPage: dewarpPage, clampZoom: clampZoom, pinchZoom: pinchZoom, panScroll: panScroll, anchoredScroll: anchoredScroll };
+  // ---- 颜色转换（自制选色盘用）----
+  // r/g/b 为 0-255，h 为 0-360，s/v 为 0-1
+  function rgbToHex(r, g, b) {
+    function part(v) {
+      v = Math.round(Math.max(0, Math.min(255, v)));
+      return (v < 16 ? '0' : '') + v.toString(16);
+    }
+    return '#' + part(r) + part(g) + part(b);
+  }
+  function hsvToRgb(h, s, v) {
+    h = ((h % 360) + 360) % 360;
+    var c = v * s, x = c * (1 - Math.abs((h / 60) % 2 - 1)), m = v - c;
+    var r, g, b;
+    if (h < 60) { r = c; g = x; b = 0; }
+    else if (h < 120) { r = x; g = c; b = 0; }
+    else if (h < 180) { r = 0; g = c; b = x; }
+    else if (h < 240) { r = 0; g = x; b = c; }
+    else if (h < 300) { r = x; g = 0; b = c; }
+    else { r = c; g = 0; b = x; }
+    return { r: Math.round((r + m) * 255), g: Math.round((g + m) * 255), b: Math.round((b + m) * 255) };
+  }
+  function hsvToHex(h, s, v) {
+    var rgb = hsvToRgb(h, s, v);
+    return rgbToHex(rgb.r, rgb.g, rgb.b);
+  }
+  function rgbToHsv(r, g, b) {
+    r /= 255; g /= 255; b /= 255;
+    var max = Math.max(r, g, b), min = Math.min(r, g, b), d = max - min;
+    var h = 0;
+    if (d > 0) {
+      if (max === r) h = 60 * (((g - b) / d) % 6);
+      else if (max === g) h = 60 * ((b - r) / d + 2);
+      else h = 60 * ((r - g) / d + 4);
+    }
+    if (h < 0) h += 360;
+    return { h: h, s: max === 0 ? 0 : d / max, v: max };
+  }
+  function hexToHsv(hex) {
+    var rgb = hexToRgb(hex);
+    return rgbToHsv(rgb.r * 255, rgb.g * 255, rgb.b * 255);
+  }
+  // 规范化十六进制颜色（小写 #rrggbb），不合法返回 null
+  function normalizeHex(hex) {
+    var m = /^#?([0-9a-f]{6})$/i.exec(hex || '');
+    return m ? '#' + m[1].toLowerCase() : null;
+  }
+
+  var api = { buildPdf: buildPdf, displayToPdf: displayToPdf, hexToRgb: hexToRgb, dataUrlToBytes: dataUrlToBytes, eraseStrokePoints: eraseStrokePoints, enhanceScanPixels: enhanceScanPixels, detectDocumentQuad: detectDocumentQuad, warpPerspective: warpPerspective, dewarpPage: dewarpPage, clampZoom: clampZoom, pinchZoom: pinchZoom, panScroll: panScroll, anchoredScroll: anchoredScroll, rgbToHex: rgbToHex, hsvToRgb: hsvToRgb, hsvToHex: hsvToHex, rgbToHsv: rgbToHsv, hexToHsv: hexToHsv, normalizeHex: normalizeHex };
   if (typeof module !== 'undefined' && module.exports) module.exports = api;
   global.PdfCore = api;
 })(typeof window !== 'undefined' ? window : globalThis);
