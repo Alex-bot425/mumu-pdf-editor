@@ -94,6 +94,58 @@ async function makeDoc(pageCount, presetRotationPage) {
   try { await PdfCore.buildPdf(PDFLib, [], getBytes); } catch (e) { threw = true; }
   check('空页面导出抛错', threw);
 
+  // --- 自动找纸边 + 透视拉正（合成场景） ---
+  function makeScene(w, h, quad, paperVal, deskVal, withText) {
+    const gray = new Float32Array(w * h);
+    const rgba = new Uint8ClampedArray(w * h * 4);
+    const inside = (x, y) => {
+      let s = 0;
+      for (let i = 0; i < 4; i++) {
+        const a = quad[i], b = quad[(i + 1) % 4];
+        const c = (b.x - a.x) * (y - a.y) - (b.y - a.y) * (x - a.x);
+        if (c) { const sg = c > 0 ? 1 : -1; if (!s) s = sg; else if (sg !== s) return false; }
+      }
+      return true;
+    };
+    for (let y = 0; y < h; y++) {
+      for (let x = 0; x < w; x++) {
+        let v = deskVal + 10 * Math.sin(x / 50);
+        if (quad && inside(x / (w - 1), y / (h - 1))) {
+          v = paperVal;
+          if (withText && y % 46 > 14 && y % 46 < 22 && x % 18 < 12) v = 40; // 黑字条纹
+        }
+        gray[y * w + x] = v;
+        const i = (y * w + x) * 4;
+        rgba[i] = rgba[i + 1] = rgba[i + 2] = v; rgba[i + 3] = 255;
+      }
+    }
+    return { gray, rgba };
+  }
+  const truth = [{ x: 0.22, y: 0.14 }, { x: 0.86, y: 0.08 }, { x: 0.92, y: 0.88 }, { x: 0.14, y: 0.94 }];
+  const scene = makeScene(800, 1000, truth, 225, 60, true);
+  const found = PdfCore.detectDocumentQuad(scene.gray, 800, 1000);
+  check('斜放纸张能检测到四角', !!found);
+  if (found) {
+    const errs = found.map((p, i) => Math.hypot(p.x - truth[i].x, p.y - truth[i].y));
+    check('四角误差 < 0.02（实际 ' + errs.map((e) => e.toFixed(4)).join('/') + ')',
+      errs.every((e) => e < 0.02));
+    const warped = PdfCore.warpPerspective(scene.rgba, 800, 1000, found);
+    check('拉正尺寸合理 (' + warped.width + 'x' + warped.height + ')',
+      warped.width > 400 && warped.width < 700 && warped.height > 600 && warped.height < 900);
+    let bright = 0;
+    for (let i = 0; i < warped.data.length; i += 4) if (warped.data[i] > 180) bright++;
+    const brightFrac = bright / (warped.width * warped.height);
+    check('拉正后以白色纸面为主 (' + brightFrac.toFixed(3) + ')', brightFrac > 0.8);
+  }
+  const fullPaper = makeScene(800, 1000,
+    [{ x: 0, y: 0 }, { x: 1, y: 0 }, { x: 1, y: 1 }, { x: 0, y: 1 }], 225, 60, true);
+  check('整幅都是纸不误裁 (null)', PdfCore.detectDocumentQuad(fullPaper.gray, 800, 1000) === null);
+  const pureDesk = makeScene(800, 1000, null, 225, 70, false);
+  check('纯桌面无纸 (null)', PdfCore.detectDocumentQuad(pureDesk.gray, 800, 1000) === null);
+  const smallPaper = makeScene(800, 1000,
+    [{ x: 0.4, y: 0.4 }, { x: 0.6, y: 0.4 }, { x: 0.6, y: 0.6 }, { x: 0.4, y: 0.6 }], 225, 60, true);
+  check('纸太小不裁 (null)', PdfCore.detectDocumentQuad(smallPaper.gray, 800, 1000) === null);
+
   // 保存样本供人工查看
   fs.writeFileSync(path.join(__dirname, 'sample-output.pdf'), out);
   console.log('sample-output.pdf 已生成，' + out.length + ' 字节');

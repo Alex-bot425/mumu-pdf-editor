@@ -205,4 +205,4 @@ body[data-tool="select"] .page-box{touch-action:auto}
 .empty-card .btn.big{display:block; margin:10px auto 0}
 #scan-preview{width:100%; max-height:50vh; object-fit:contain; background:#eee; border-radius:12px; border:1px solid var(--line)}
 .scan-modes{display:flex; gap:8px; margin-top:12px; flex-wrap:wrap}
-.scan-mode.active{background:var(--navy); color:#fff}
+.scan-mode.active,#btn-scan-crop.active{background:var(--navy); color:#fff}

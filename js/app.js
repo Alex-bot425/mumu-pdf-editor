@@ -36,7 +36,7 @@ var docSeq = 0;
 function $(id) { return document.getElementById(id); }
 var els = {};
 ['btn-open','btn-pages','btn-export','btn-open-empty','file-input','merge-input','btn-home','btn-scan','btn-scan-empty','scan-input',
- 'scan-modal','scan-preview','scan-count','btn-scan-rotate','btn-scan-retake','btn-scan-more','btn-scan-cancel','btn-scan-done',
+ 'scan-modal','scan-preview','scan-count','btn-scan-rotate','btn-scan-crop','btn-scan-retake','btn-scan-more','btn-scan-cancel','btn-scan-done',
  'empty','stage','loading','btn-viewmode',
  'docbar','filename','btn-prev','btn-next','page-indicator',
  'btn-zoom-in','btn-zoom-out','zoom-label','toolbar','tool-options',
@@ -285,7 +285,10 @@ var scanPages = [];        // 已确认的扫描页（JPEG dataURL）
 var scanRawCanvas = null;  // 当前照片原图
 var scanRotation = 0;
 var scanMode = 'color';
+var scanAutoCrop = true;   // 自动找纸边+透视拉正，默认开
 var scanCurrentUrl = null;
+// 纸边检测缓存：同一张照片同一旋转角只检测一次，切换模式不重复算
+var scanQuadCache = { raw: null, rotation: -1, quad: null };
 
 function startScan() {
   scanPages = [];
@@ -305,6 +308,10 @@ els['btn-scan-cancel'].addEventListener('click', function () {
 });
 els['btn-scan-rotate'].addEventListener('click', function () {
   scanRotation = (scanRotation + 90) % 360;
+  renderScanPreview();
+});
+els['btn-scan-crop'].addEventListener('click', function () {
+  scanAutoCrop = !scanAutoCrop;
   renderScanPreview();
 });
 document.querySelectorAll('.scan-mode').forEach(function (b) {
@@ -362,6 +369,36 @@ function updateScanCount() {
   document.querySelectorAll('.scan-mode').forEach(function (b) {
     b.classList.toggle('active', b.dataset.scanMode === scanMode);
   });
+  els['btn-scan-crop'].textContent = '自动裁边：' + (scanAutoCrop ? '开' : '关');
+  els['btn-scan-crop'].classList.toggle('active', scanAutoCrop);
+}
+
+// 在缩小图（宽约 400）上检测纸边四角，检测不到返回 null 用整图。结果按照片+旋转角缓存。
+function detectScanQuad(rotatedCanvas) {
+  if (scanQuadCache.raw === scanRawCanvas && scanQuadCache.rotation === scanRotation) {
+    return scanQuadCache.quad;
+  }
+  var quad = null;
+  try {
+    var smallW = Math.min(400, rotatedCanvas.width);
+    var smallH = Math.max(2, Math.round(rotatedCanvas.height * smallW / rotatedCanvas.width));
+    var small = document.createElement('canvas');
+    small.width = smallW;
+    small.height = smallH;
+    var sctx = small.getContext('2d');
+    sctx.drawImage(rotatedCanvas, 0, 0, smallW, smallH);
+    var pixels = sctx.getImageData(0, 0, smallW, smallH).data;
+    var gray = new Float32Array(smallW * smallH);
+    for (var i = 0; i < gray.length; i++) {
+      var j = i * 4;
+      gray[i] = 0.299 * pixels[j] + 0.587 * pixels[j + 1] + 0.114 * pixels[j + 2];
+    }
+    quad = PdfCore.detectDocumentQuad(gray, smallW, smallH);
+  } catch (err) {
+    quad = null; // 检测出任何问题都退回整图，不影响扫描
+  }
+  scanQuadCache = { raw: scanRawCanvas, rotation: scanRotation, quad: quad };
+  return quad;
 }
 
 function renderScanPreview() {
@@ -375,6 +412,26 @@ function renderScanPreview() {
   ctx.translate(canvas.width / 2, canvas.height / 2);
   ctx.rotate(scanRotation * Math.PI / 180);
   ctx.drawImage(src, -src.width / 2, -src.height / 2);
+  ctx.setTransform(1, 0, 0, 1, 0, 0);
+  // 自动裁边与增强相互独立：原图模式也裁边拉正，检测失败用整图
+  if (scanAutoCrop) {
+    var quad = detectScanQuad(canvas);
+    if (quad) {
+      try {
+        var imgData = ctx.getImageData(0, 0, canvas.width, canvas.height);
+        var warped = PdfCore.warpPerspective(imgData.data, canvas.width, canvas.height, quad);
+        if (warped) {
+          var warpCanvas = document.createElement('canvas');
+          warpCanvas.width = warped.width;
+          warpCanvas.height = warped.height;
+          warpCanvas.getContext('2d').putImageData(
+            new ImageData(warped.data, warped.width, warped.height), 0, 0);
+          canvas = warpCanvas;
+          ctx = canvas.getContext('2d');
+        }
+      } catch (err) { /* 拉正失败就用整图 */ }
+    }
+  }
   if (scanMode !== 'original') enhanceScan(ctx, canvas.width, canvas.height, scanMode);
   scanCurrentUrl = canvas.toDataURL('image/jpeg', 0.88);
   els['scan-preview'].src = scanCurrentUrl;
