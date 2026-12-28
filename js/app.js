@@ -36,6 +36,7 @@ var els = {};
  'btn-zoom-in','btn-zoom-out','zoom-label','toolbar','tool-options',
  'color-row','width-range','toast','ios-hint','ios-hint-close',
  'pages-modal','thumb-grid','btn-merge','btn-extract',
+ 'merge-modal','merge-list','merge-count','btn-merge-all','btn-merge-none','btn-merge-cancel','btn-merge-confirm',
  'text-modal','text-input','text-colors','text-size','btn-text-confirm',
  'sign-modal','sign-pad','btn-sign-clear','btn-sign-confirm',
  'tool-text','tool-sign','tool-undo','stage-wrap'
@@ -122,19 +123,94 @@ async function openMain(file) {
   }
 }
 
-async function mergePdf(file) {
+/* 合并：支持一次多选多个文件，合并前先出确认清单，
+   避免在系统文件选择器里误选一串文件直接进来 */
+var pendingMergeFiles = [];
+
+function formatSize(bytes) {
+  if (bytes < 1024) return bytes + ' B';
+  if (bytes < 1048576) return (bytes / 1024).toFixed(0) + ' KB';
+  return (bytes / 1048576).toFixed(1) + ' MB';
+}
+
+function showMergeConfirm(files) {
+  pendingMergeFiles = files;
+  var list = els['merge-list'];
+  list.innerHTML = '';
+  files.forEach(function (file, idx) {
+    var label = document.createElement('label');
+    label.className = 'merge-item';
+    var check = document.createElement('input');
+    check.type = 'checkbox';
+    check.checked = true;
+    check.dataset.idx = idx;
+    check.addEventListener('change', function () {
+      label.classList.toggle('unchecked', !check.checked);
+      updateMergeCount();
+    });
+    var name = document.createElement('span');
+    name.className = 'merge-name';
+    name.textContent = file.name || ('文件 ' + (idx + 1));
+    var size = document.createElement('span');
+    size.className = 'merge-size';
+    size.textContent = formatSize(file.size || 0);
+    label.appendChild(check);
+    label.appendChild(name);
+    label.appendChild(size);
+    list.appendChild(label);
+  });
+  updateMergeCount();
+  els['merge-modal'].classList.remove('hidden');
+}
+
+function mergeCheckedFiles() {
+  var checks = els['merge-list'].querySelectorAll('input[type=checkbox]');
+  var chosen = [];
+  checks.forEach(function (c) { if (c.checked) chosen.push(pendingMergeFiles[Number(c.dataset.idx)]); });
+  return chosen;
+}
+
+function updateMergeCount() {
+  var n = mergeCheckedFiles().length;
+  els['merge-count'].textContent = '已选 ' + n + ' / ' + pendingMergeFiles.length + ' 个';
+  els['btn-merge-confirm'].disabled = n === 0;
+  els['btn-merge-confirm'].textContent = n ? ('合并这 ' + n + ' 个文件') : '合并选中的文件';
+}
+
+function setAllMergeChecked(on) {
+  els['merge-list'].querySelectorAll('.merge-item').forEach(function (label) {
+    var c = label.querySelector('input[type=checkbox]');
+    c.checked = on;
+    label.classList.toggle('unchecked', !on);
+  });
+  updateMergeCount();
+}
+
+async function mergePdfFiles(files) {
   setLoading(true, '正在合并…');
-  try {
-    var pages = await loadPdfFile(file);
+  var addedPages = 0, okFiles = 0, failed = [];
+  var newPages = [];
+  for (var i = 0; i < files.length; i++) {
+    try {
+      var pages = await loadPdfFile(files[i]);
+      newPages = newPages.concat(pages);
+      addedPages += pages.length;
+      okFiles++;
+    } catch (err) {
+      failed.push((files[i].name || '文件') + '：' + friendlyError(err));
+    }
+  }
+  setLoading(false);
+  if (newPages.length) {
     pushHistory();
-    state.pages = state.pages.concat(pages);
-    toast('已合并 ' + pages.length + ' 页，现在共 ' + state.pages.length + ' 页');
+    state.pages = state.pages.concat(newPages);
     buildThumbs();
     renderPage();
-  } catch (err) {
-    toast(friendlyError(err), 4500);
-  } finally {
-    setLoading(false);
+  }
+  if (failed.length) {
+    toast('已合并 ' + okFiles + ' 个文件（' + addedPages + ' 页）；' + failed.length + ' 个失败：' + failed[0], 6000);
+  } else {
+    toast('已合并 ' + okFiles + ' 个文件，共 ' + addedPages + ' 页，现在总共 ' + state.pages.length + ' 页');
   }
 }
 
@@ -146,8 +222,21 @@ els['file-input'].addEventListener('change', function (e) {
 });
 els['btn-merge'].addEventListener('click', function () { els['merge-input'].click(); });
 els['merge-input'].addEventListener('change', function (e) {
-  if (e.target.files[0]) mergePdf(e.target.files[0]);
+  var files = Array.prototype.slice.call(e.target.files || []);
   e.target.value = '';
+  if (files.length) showMergeConfirm(files);
+});
+els['btn-merge-all'].addEventListener('click', function () { setAllMergeChecked(true); });
+els['btn-merge-none'].addEventListener('click', function () { setAllMergeChecked(false); });
+els['btn-merge-cancel'].addEventListener('click', function () {
+  pendingMergeFiles = [];
+  els['merge-modal'].classList.add('hidden');
+});
+els['btn-merge-confirm'].addEventListener('click', function () {
+  var chosen = mergeCheckedFiles();
+  pendingMergeFiles = [];
+  els['merge-modal'].classList.add('hidden');
+  if (chosen.length) mergePdfFiles(chosen);
 });
 
 /* ---------- 渲染当前页 ---------- */

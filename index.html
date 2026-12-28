@@ -91,8 +91,30 @@
     <p class="modal-tip">点缩略图跳到该页；勾选页面后可提取导出。箭头调整顺序。</p>
     <div id="thumb-grid"></div>
     <div class="modal-actions">
-      <button id="btn-merge" class="btn">＋ 合并另一个 PDF</button>
+      <button id="btn-merge" class="btn">＋ 合并 PDF（可多选）</button>
       <button id="btn-extract" class="btn primary">提取选中页导出</button>
+    </div>
+  </div>
+</div>
+
+
+<!-- 合并确认：多选后先核对清单，避免误选一串文件 -->
+<div id="merge-modal" class="modal hidden">
+  <div class="modal-sheet">
+    <div class="modal-head">
+      <h2>确认要合并的文件</h2>
+      <button class="icon-btn modal-close" data-close="merge-modal">✕</button>
+    </div>
+    <p class="modal-tip">只勾选你真正想合并的，取消勾选的不会进来。合并顺序就是下面的顺序。</p>
+    <div class="merge-tools">
+      <button id="btn-merge-all" class="btn small">全选</button>
+      <button id="btn-merge-none" class="btn small">全不选</button>
+      <span id="merge-count"></span>
+    </div>
+    <div id="merge-list"></div>
+    <div class="modal-actions">
+      <button id="btn-merge-cancel" class="btn">取消</button>
+      <button id="btn-merge-confirm" class="btn primary">合并选中的文件</button>
     </div>
   </div>
 </div>
@@ -138,7 +160,7 @@
 <div id="toast" class="hidden"></div>
 
 <input type="file" id="file-input" accept="application/pdf,.pdf" class="hidden">
-<input type="file" id="merge-input" accept="application/pdf,.pdf" class="hidden">
+<input type="file" id="merge-input" accept="application/pdf,.pdf" multiple class="hidden">
 
 <script src="vendor/pdf.min.js"></script>
 <script src="vendor/pdf-lib.min.js"></script>
