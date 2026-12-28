@@ -152,7 +152,101 @@
     return out.save();
   }
 
-  var api = { buildPdf: buildPdf, displayToPdf: displayToPdf, hexToRgb: hexToRgb, dataUrlToBytes: dataUrlToBytes, eraseStrokePoints: eraseStrokePoints };
+  // 文档扫描增强：估计纸面光影背景并除掉，褶皱/阴影被抹平、背景推向纯白、字迹压深。
+  // data 为 RGBA 像素数组（原地修改），mode: 'color' 保留彩色章，'bw' 纯黑白文档。
+  function enhanceScanPixels(data, w, h, mode) {
+    var n = w * h;
+    var gray = new Float32Array(n);
+    for (var i = 0; i < n; i++) {
+      var j = i * 4;
+      gray[i] = 0.299 * data[j] + 0.587 * data[j + 1] + 0.114 * data[j + 2];
+    }
+    // 背景估计：分块取最大值（纸面最亮处）→ 小图模糊 → 双线性放大，得到平滑光影图
+    var block = Math.max(8, Math.round(Math.min(w, h) / 28));
+    var bw2 = Math.ceil(w / block), bh2 = Math.ceil(h / block);
+    var small = new Float32Array(bw2 * bh2);
+    for (var by = 0; by < bh2; by++) {
+      for (var bx = 0; bx < bw2; bx++) {
+        var mx = 0;
+        var y0 = by * block, x0 = bx * block;
+        var y1 = Math.min(h, y0 + block), x1 = Math.min(w, x0 + block);
+        for (var y = y0; y < y1; y++) {
+          var row = y * w;
+          for (var x = x0; x < x1; x++) if (gray[row + x] > mx) mx = gray[row + x];
+        }
+        small[by * bw2 + bx] = mx;
+      }
+    }
+    // 小图上做几遍 3x3 模糊，让光影过渡平滑
+    for (var pass = 0; pass < 6; pass++) {
+      var tmp = new Float32Array(small.length);
+      for (var yy = 0; yy < bh2; yy++) {
+        for (var xx = 0; xx < bw2; xx++) {
+          var sum = 0, cnt = 0;
+          for (var dy = -1; dy <= 1; dy++) {
+            var sy = yy + dy; if (sy < 0 || sy >= bh2) continue;
+            for (var dx = -1; dx <= 1; dx++) {
+              var sx = xx + dx; if (sx < 0 || sx >= bw2) continue;
+              sum += small[sy * bw2 + sx]; cnt++;
+            }
+          }
+          tmp[yy * bw2 + xx] = sum / cnt;
+        }
+      }
+      small = tmp;
+    }
+    function bgAt(x, y) {
+      var fx = (x + 0.5) / block - 0.5, fy = (y + 0.5) / block - 0.5;
+      var ix = Math.floor(fx), iy = Math.floor(fy);
+      var tx = fx - ix, ty = fy - iy;
+      function s(cx, cy) {
+        cx = cx < 0 ? 0 : cx >= bw2 ? bw2 - 1 : cx;
+        cy = cy < 0 ? 0 : cy >= bh2 ? bh2 - 1 : cy;
+        return small[cy * bw2 + cx];
+      }
+      var top = s(ix, iy) * (1 - tx) + s(ix + 1, iy) * tx;
+      var bot = s(ix, iy + 1) * (1 - tx) + s(ix + 1, iy + 1) * tx;
+      return top * (1 - ty) + bot * ty;
+    }
+    function clamp255(v) { return v < 0 ? 0 : v > 255 ? 255 : v; }
+    for (var py = 0; py < h; py++) {
+      for (var px = 0; px < w; px++) {
+        var idx = py * w + px, p = idx * 4;
+        var bg = bgAt(px, py);
+        if (bg < 40) bg = 40; // 防除零，极暗处不强行提亮
+        var norm = gray[idx] / bg; // 1=纸面，越小越是字迹
+        if (mode === 'bw') {
+          // 软阈值：纸面(含褶皱)归白，字迹归黑，边缘保留灰阶抗锯齿
+          var v;
+          if (norm >= 0.86) v = 255;
+          else if (norm <= 0.55) v = 0;
+          else v = 255 * (norm - 0.55) / 0.31;
+          data[p] = data[p + 1] = data[p + 2] = v;
+        } else {
+          // 彩色：各通道除以背景光影，再拉伸并把近白推向纯白，章和彩色保留
+          var mxc = Math.max(data[p], data[p + 1], data[p + 2]);
+          var mnc = Math.min(data[p], data[p + 1], data[p + 2]);
+          var colorful = mxc - mnc > 35;
+          for (var c = 0; c < 3; c++) {
+            var cv = data[p + c] * 255 / bg;
+            cv = (cv - 45) * 255 / (242 - 45);
+            cv = clamp255(cv);
+            if (!colorful && cv > 212) cv = 255 - (255 - cv) * 0.3;
+            data[p + c] = cv;
+          }
+          // 轻微增饱和，让红章更像扫描件
+          var g2 = 0.299 * data[p] + 0.587 * data[p + 1] + 0.114 * data[p + 2];
+          if (g2 < 235) {
+            for (var c2 = 0; c2 < 3; c2++) {
+              data[p + c2] = clamp255(g2 + (data[p + c2] - g2) * 1.15);
+            }
+          }
+        }
+      }
+    }
+  }
+
+  var api = { buildPdf: buildPdf, displayToPdf: displayToPdf, hexToRgb: hexToRgb, dataUrlToBytes: dataUrlToBytes, eraseStrokePoints: eraseStrokePoints, enhanceScanPixels: enhanceScanPixels };
   if (typeof module !== 'undefined' && module.exports) module.exports = api;
   global.PdfCore = api;
 })(typeof window !== 'undefined' ? window : globalThis);

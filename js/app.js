@@ -381,25 +381,10 @@ function renderScanPreview() {
   updateScanCount();
 }
 
-// 扫描增强：拉伸对比让纸面变白、字迹变深。黑白模式再转灰度。
+// 扫描增强：文档扫描算法，去褶皱阴影、背景纯白、字迹压深（见 pdf-core）。
 function enhanceScan(ctx, w, h, mode) {
   var img = ctx.getImageData(0, 0, w, h);
-  var d = img.data;
-  function stretch(v, lo, hi) {
-    v = (v - lo) * 255 / (hi - lo);
-    return v < 0 ? 0 : v > 255 ? 255 : v;
-  }
-  for (var i = 0; i < d.length; i += 4) {
-    if (mode === 'bw') {
-      var gray = 0.299 * d[i] + 0.587 * d[i + 1] + 0.114 * d[i + 2];
-      var v = stretch(gray, 70, 205);
-      d[i] = d[i + 1] = d[i + 2] = v;
-    } else {
-      d[i] = stretch(d[i], 35, 235);
-      d[i + 1] = stretch(d[i + 1], 35, 235);
-      d[i + 2] = stretch(d[i + 2], 35, 235);
-    }
-  }
+  PdfCore.enhanceScanPixels(img.data, w, h, mode);
   ctx.putImageData(img, 0, 0);
 }
 
