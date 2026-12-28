@@ -886,8 +886,15 @@ els['btn-extract'].addEventListener('click', function () {
 /* ---------- Service Worker（离线） ---------- */
 if ('serviceWorker' in navigator &&
     (location.protocol === 'https:' || location.hostname === 'localhost' || location.hostname === '127.0.0.1')) {
+  var hadController = !!navigator.serviceWorker.controller;
+  var reloading = false;
+  navigator.serviceWorker.addEventListener('controllerchange', function () {
+    if (hadController && !reloading) { reloading = true; location.reload(); }
+  });
   window.addEventListener('load', function () {
-    navigator.serviceWorker.register('sw.js').catch(function () { /* 离线不可用不阻塞使用 */ });
+    navigator.serviceWorker.register('sw.js').then(function (reg) {
+      reg.update(); // 每次打开都检查有没有新版
+    }).catch(function () { /* 离线不可用不阻塞使用 */ });
   });
 }
 

@@ -1,7 +1,7 @@
 /* Service Worker：缓存全部静态资源，首次打开后可离线使用。
    所有路径均为相对路径，适合 GitHub Pages 子路径部署。
    更新应用时把 CACHE_VERSION 改大一号即可。 */
-var CACHE_VERSION = 'pdf-editor-v4';
+var CACHE_VERSION = 'pdf-editor-v5';
 var ASSETS = [
   './',
   'index.html',
@@ -35,20 +35,37 @@ self.addEventListener('activate', function (event) {
 
 self.addEventListener('fetch', function (event) {
   if (event.request.method !== 'GET') return;
-  event.respondWith(
-    caches.match(event.request, { ignoreSearch: true }).then(function (cached) {
-      if (cached) return cached;
-      return fetch(event.request).then(function (response) {
-        // 只缓存同源成功响应
-        if (response && response.ok && new URL(event.request.url).origin === self.location.origin) {
+  var url = new URL(event.request.url);
+  var isCode = event.request.mode === 'navigate' ||
+    /\.(html|js|css|webmanifest)$/.test(url.pathname) || url.pathname.endsWith('/');
+  if (isCode) {
+    // 网络优先：有网时永远是新版，断网用缓存
+    event.respondWith(
+      fetch(event.request).then(function (response) {
+        if (response && response.ok && url.origin === self.location.origin) {
           var copy = response.clone();
           caches.open(CACHE_VERSION).then(function (cache) { cache.put(event.request, copy); });
         }
         return response;
       }).catch(function () {
-        // 离线且未缓存：导航请求回退到首页
-        if (event.request.mode === 'navigate') return caches.match('index.html');
-        throw new Error('offline');
+        return caches.match(event.request, { ignoreSearch: true }).then(function (cached) {
+          if (cached) return cached;
+          if (event.request.mode === 'navigate') return caches.match('index.html');
+          throw new Error('offline');
+        });
+      })
+    );
+    return;
+  }
+  event.respondWith(
+    caches.match(event.request, { ignoreSearch: true }).then(function (cached) {
+      if (cached) return cached;
+      return fetch(event.request).then(function (response) {
+        if (response && response.ok && url.origin === self.location.origin) {
+          var copy = response.clone();
+          caches.open(CACHE_VERSION).then(function (cache) { cache.put(event.request, copy); });
+        }
+        return response;
       });
     })
   );
