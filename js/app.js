@@ -43,7 +43,7 @@ var els = {};
  'btn-zoom-in','btn-zoom-out','zoom-label','toolbar','tool-options',
  'color-row','width-range','width-label','size-preview','toast','ios-hint','ios-hint-close',
  'pages-modal','thumb-grid','btn-merge','btn-extract',
- 'merge-modal','merge-list','merge-count','btn-merge-all','btn-merge-none','btn-merge-cancel','btn-merge-confirm',
+ 'merge-modal','merge-title','merge-tip','merge-list','merge-count','btn-merge-all','btn-merge-none','btn-merge-cancel','btn-merge-confirm',
  'text-modal','text-input','text-colors','text-size','btn-text-confirm',
  'sign-modal','sign-pad','btn-sign-clear','btn-sign-confirm',
  'color-modal','color-sv','color-sv-thumb','color-hue','color-preview','color-hex',
@@ -106,27 +106,32 @@ async function loadPdfFile(file) {
   return pages;
 }
 
+// 把已加载的页面设为当前文档（单文件打开、多文件合成打开共用）
+async function applyOpenedDocument(pages, fileName) {
+  state.pages = pages;
+  state.current = 0;
+  state.zoom = 1;
+  state.history = [];
+  state.selectedAnn = -1;
+  state.selectedPage = -1;
+  state.fileName = fileName || 'document.pdf';
+  els['empty'].classList.add('hidden');
+  els['stage'].classList.remove('hidden');
+  els['docbar'].classList.remove('hidden');
+  els['filename'].classList.remove('hidden');
+  els['filename'].textContent = state.fileName;
+  els['toolbar'].classList.remove('hidden');
+  els['btn-pages'].disabled = false;
+  els['btn-export'].disabled = false;
+  updateUndoBtn();
+  await renderPage('top');
+}
+
 async function openMain(file) {
   setLoading(true);
   try {
     var pages = await loadPdfFile(file);
-    state.pages = pages;
-    state.current = 0;
-    state.zoom = 1;
-    state.history = [];
-    state.selectedAnn = -1;
-    state.selectedPage = -1;
-    state.fileName = file.name || 'document.pdf';
-    els['empty'].classList.add('hidden');
-    els['stage'].classList.remove('hidden');
-    els['docbar'].classList.remove('hidden');
-    els['filename'].classList.remove('hidden');
-    els['filename'].textContent = state.fileName;
-    els['toolbar'].classList.remove('hidden');
-    els['btn-pages'].disabled = false;
-    els['btn-export'].disabled = false;
-    updateUndoBtn();
-    await renderPage('top');
+    await applyOpenedDocument(pages, file.name);
     toast('已打开，共 ' + pages.length + ' 页');
   } catch (err) {
     toast(friendlyError(err), 4500);
@@ -135,9 +140,44 @@ async function openMain(file) {
   }
 }
 
-/* 合并：支持一次多选多个文件，合并前先出确认清单，
+// 多选打开：按清单顺序把所有文件合成一个文档；失败的逐个提示，其余照常打开
+async function openPdfFiles(files) {
+  if (files.length === 1) { openMain(files[0]); return; }
+  setLoading(true, '正在打开…');
+  var allPages = [], okFiles = 0, failed = [], firstOkName = null;
+  for (var i = 0; i < files.length; i++) {
+    try {
+      var pages = await loadPdfFile(files[i]);
+      allPages = allPages.concat(pages);
+      if (!firstOkName) firstOkName = files[i].name;
+      okFiles++;
+    } catch (err) {
+      failed.push((files[i].name || '文件') + '：' + friendlyError(err));
+    }
+  }
+  if (!allPages.length) {
+    // 全部失败：不改变当前文档
+    setLoading(false);
+    toast('都没打开成功：' + failed[0], 6000);
+    return;
+  }
+  try {
+    await applyOpenedDocument(allPages, firstOkName);
+  } finally {
+    setLoading(false);
+  }
+  if (failed.length) {
+    toast('已打开 ' + okFiles + ' 个文件（共 ' + allPages.length + ' 页）；' +
+      failed.length + ' 个失败：' + failed[0], 6000);
+  } else {
+    toast('已打开 ' + okFiles + ' 个文件，共 ' + allPages.length + ' 页');
+  }
+}
+
+/* 打开/合并都支持一次多选多个文件，操作前先出确认清单，
    避免在系统文件选择器里误选一串文件直接进来 */
 var pendingMergeFiles = [];
+var pendingFileMode = 'merge'; // 'open' 打开 | 'merge' 合并
 
 function formatSize(bytes) {
   if (bytes < 1024) return bytes + ' B';
@@ -145,8 +185,13 @@ function formatSize(bytes) {
   return (bytes / 1048576).toFixed(1) + ' MB';
 }
 
-function showMergeConfirm(files) {
+function showFileConfirm(files, mode) {
   pendingMergeFiles = files;
+  pendingFileMode = mode;
+  els['merge-title'].textContent = mode === 'open' ? '确认要打开的文件' : '确认要合并的文件';
+  els['merge-tip'].textContent = mode === 'open'
+    ? '只勾选你真正想打开的，取消勾选的不会进来。多个文件会按下面的顺序合成一个文档打开。'
+    : '只勾选你真正想合并的，取消勾选的不会进来。合并顺序就是下面的顺序。';
   var list = els['merge-list'];
   list.innerHTML = '';
   files.forEach(function (file, idx) {
@@ -186,7 +231,11 @@ function updateMergeCount() {
   var n = mergeCheckedFiles().length;
   els['merge-count'].textContent = '已选 ' + n + ' / ' + pendingMergeFiles.length + ' 个';
   els['btn-merge-confirm'].disabled = n === 0;
-  els['btn-merge-confirm'].textContent = n ? ('合并这 ' + n + ' 个文件') : '合并选中的文件';
+  if (pendingFileMode === 'open') {
+    els['btn-merge-confirm'].textContent = n ? ('确定打开这 ' + n + ' 个文件') : '确定打开选中的文件';
+  } else {
+    els['btn-merge-confirm'].textContent = n ? ('合并这 ' + n + ' 个文件') : '合并选中的文件';
+  }
 }
 
 function setAllMergeChecked(on) {
@@ -229,14 +278,15 @@ async function mergePdfFiles(files) {
 els['btn-open'].addEventListener('click', function () { els['file-input'].click(); });
 els['btn-open-empty'].addEventListener('click', function () { els['file-input'].click(); });
 els['file-input'].addEventListener('change', function (e) {
-  if (e.target.files[0]) openMain(e.target.files[0]);
+  var files = Array.prototype.slice.call(e.target.files || []);
   e.target.value = '';
+  if (files.length) showFileConfirm(files, 'open');
 });
 els['btn-merge'].addEventListener('click', function () { els['merge-input'].click(); });
 els['merge-input'].addEventListener('change', function (e) {
   var files = Array.prototype.slice.call(e.target.files || []);
   e.target.value = '';
-  if (files.length) showMergeConfirm(files);
+  if (files.length) showFileConfirm(files, 'merge');
 });
 els['btn-merge-all'].addEventListener('click', function () { setAllMergeChecked(true); });
 els['btn-merge-none'].addEventListener('click', function () { setAllMergeChecked(false); });
@@ -246,9 +296,12 @@ els['btn-merge-cancel'].addEventListener('click', function () {
 });
 els['btn-merge-confirm'].addEventListener('click', function () {
   var chosen = mergeCheckedFiles();
+  var mode = pendingFileMode;
   pendingMergeFiles = [];
   els['merge-modal'].classList.add('hidden');
-  if (chosen.length) mergePdfFiles(chosen);
+  if (!chosen.length) return;
+  if (mode === 'open') openPdfFiles(chosen);
+  else mergePdfFiles(chosen);
 });
 
 

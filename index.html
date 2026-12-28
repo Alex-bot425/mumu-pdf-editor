@@ -100,10 +100,10 @@
 <div id="merge-modal" class="modal hidden">
   <div class="modal-sheet">
     <div class="modal-head">
-      <h2>确认要合并的文件</h2>
+      <h2 id="merge-title">确认要合并的文件</h2>
       <button class="icon-btn modal-close" data-close="merge-modal">✕</button>
     </div>
-    <p class="modal-tip">只勾选你真正想合并的，取消勾选的不会进来。合并顺序就是下面的顺序。</p>
+    <p class="modal-tip" id="merge-tip">只勾选你真正想合并的，取消勾选的不会进来。合并顺序就是下面的顺序。</p>
     <div class="merge-tools">
       <button id="btn-merge-all" class="btn small">全选</button>
       <button id="btn-merge-none" class="btn small">全不选</button>
@@ -233,7 +233,7 @@
 
 <div id="toast" class="hidden"></div>
 
-<input type="file" id="file-input" accept="application/pdf,.pdf" class="hidden">
+<input type="file" id="file-input" accept="application/pdf,.pdf" multiple class="hidden">
 <input type="file" id="scan-input" accept="image/*" capture="environment" class="hidden">
 <input type="file" id="merge-input" accept="application/pdf,.pdf" multiple class="hidden">
 
