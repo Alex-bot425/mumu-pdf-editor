@@ -1,7 +1,7 @@
 /* Service Worker：缓存全部静态资源，首次打开后可离线使用。
    所有路径均为相对路径，适合 GitHub Pages 子路径部署。
    更新应用时把 CACHE_VERSION 改大一号即可。 */
-var CACHE_VERSION = 'pdf-editor-v1';
+var CACHE_VERSION = 'pdf-editor-v2';
 var ASSETS = [
   './',
   'index.html',
@@ -12,11 +12,7 @@ var ASSETS = [
   'vendor/pdf.worker.min.js',
   'vendor/pdf-lib.min.js',
   'manifest.webmanifest',
-  'icons/icon.svg',
-  'icons/icon-192.png',
-  'icons/icon-512.png',
-  'icons/icon-maskable-512.png',
-  'icons/apple-touch-icon.png'
+  'icons/icon.svg'
 ];
 
 self.addEventListener('install', function (event) {
