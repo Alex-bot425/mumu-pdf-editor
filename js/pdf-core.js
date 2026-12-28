@@ -35,6 +35,33 @@
     }
   }
 
+
+  // 橡皮擦：沿线段 a->b（显示归一化坐标）擦掉笔画 points 中半径 radius 内的点，
+  // 返回擦剩的点段数组（每段是一个 points 数组），一段笔画被擦断时会变成多段。
+  // radius 与距离都以“页面高度”为单位，aspect 为页面显示宽/高，用于把 u 方向换算到同一尺度。
+  function eraseStrokePoints(points, a, b, radius, aspect) {
+    var ax = a[0] * aspect, ay = a[1], bx = b[0] * aspect, by = b[1];
+    var dx = bx - ax, dy = by - ay;
+    var len2 = dx * dx + dy * dy;
+    function distToSegment(px, py) {
+      var t = len2 === 0 ? 0 : ((px - ax) * dx + (py - ay) * dy) / len2;
+      t = Math.max(0, Math.min(1, t));
+      return Math.hypot(px - (ax + t * dx), py - (ay + t * dy));
+    }
+    var runs = [], run = null, erased = false;
+    points.forEach(function (pt) {
+      if (distToSegment(pt[0] * aspect, pt[1]) <= radius) {
+        erased = true;
+        if (run) { runs.push(run); run = null; }
+      } else {
+        if (!run) run = [];
+        run.push(pt);
+      }
+    });
+    if (run) runs.push(run);
+    return { runs: runs, erased: erased };
+  }
+
   function dataUrlToBytes(dataUrl) {
     var base64 = dataUrl.split(',')[1] || '';
     if (typeof atob === 'function') {
@@ -125,7 +152,7 @@
     return out.save();
   }
 
-  var api = { buildPdf: buildPdf, displayToPdf: displayToPdf, hexToRgb: hexToRgb, dataUrlToBytes: dataUrlToBytes };
+  var api = { buildPdf: buildPdf, displayToPdf: displayToPdf, hexToRgb: hexToRgb, dataUrlToBytes: dataUrlToBytes, eraseStrokePoints: eraseStrokePoints };
   if (typeof module !== 'undefined' && module.exports) module.exports = api;
   global.PdfCore = api;
 })(typeof window !== 'undefined' ? window : globalThis);

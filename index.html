@@ -59,6 +59,7 @@
       <canvas id="pdf-canvas"></canvas>
       <canvas id="ink-canvas"></canvas>
       <div id="ann-layer"></div>
+      <div id="eraser-cursor" class="hidden"></div>
     </div>
   </div>
   <div id="loading" class="hidden">正在打开…</div>
@@ -66,7 +67,8 @@
 
 <div id="tool-options" class="hidden">
   <div id="color-row"></div>
-  <label id="width-wrap">粗细
+  <label id="width-wrap"><span id="width-label">粗细</span>
+    <span id="size-preview"></span>
     <input id="width-range" type="range" min="1" max="10" step="1" value="3">
   </label>
 </div>

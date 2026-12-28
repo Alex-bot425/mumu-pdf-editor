@@ -20,6 +20,7 @@ var state = {
   hlColor: HL_COLORS[0],
   textColor: TEXT_COLORS[0],
   widthLevel: 3,
+  eraserLevel: 3,
   fileName: 'document.pdf',
   history: [],
   selectedAnn: -1,
@@ -34,7 +35,7 @@ var els = {};
  'empty','stage','page-box','pdf-canvas','ink-canvas','ann-layer','loading',
  'docbar','filename','btn-prev','btn-next','page-indicator',
  'btn-zoom-in','btn-zoom-out','zoom-label','toolbar','tool-options',
- 'color-row','width-range','toast','ios-hint','ios-hint-close',
+ 'color-row','width-range','width-label','size-preview','eraser-cursor','toast','ios-hint','ios-hint-close',
  'pages-modal','thumb-grid','btn-merge','btn-extract',
  'merge-modal','merge-list','merge-count','btn-merge-all','btn-merge-none','btn-merge-cancel','btn-merge-confirm',
  'text-modal','text-input','text-colors','text-size','btn-text-confirm',
@@ -367,9 +368,14 @@ function setTool(tool) {
   document.querySelectorAll('#toolbar .tool[data-tool]').forEach(function (b) {
     b.classList.toggle('active', b.dataset.tool === tool);
   });
-  var showOpts = tool === 'pen' || tool === 'highlight';
+  var showOpts = tool === 'pen' || tool === 'highlight' || tool === 'eraser';
   els['tool-options'].classList.toggle('hidden', !showOpts);
-  if (showOpts) buildColorRow();
+  els['color-row'].classList.toggle('hidden', tool === 'eraser');
+  els['width-label'].textContent = tool === 'eraser' ? '橡皮大小' : '粗细';
+  els['width-range'].value = tool === 'eraser' ? state.eraserLevel : state.widthLevel;
+  updateSizePreview();
+  if (tool !== 'eraser') els['eraser-cursor'].classList.add('hidden');
+  if (tool === 'pen' || tool === 'highlight') buildColorRow();
   if (tool !== 'select') { state.selectedAnn = -1; buildAnnLayer(); }
 }
 document.querySelectorAll('#toolbar .tool[data-tool]').forEach(function (b) {
@@ -393,8 +399,29 @@ function buildColorRow() {
   });
 }
 els['width-range'].addEventListener('input', function (e) {
-  state.widthLevel = +e.target.value;
+  if (state.tool === 'eraser') state.eraserLevel = +e.target.value;
+  else state.widthLevel = +e.target.value;
+  updateSizePreview();
 });
+function updateSizePreview() {
+  var level = state.tool === 'eraser' ? state.eraserLevel : state.widthLevel;
+  var px = state.tool === 'eraser' ? 6 + level * 3 : 2 + level * 1.6;
+  els['size-preview'].style.width = px + 'px';
+  els['size-preview'].style.height = px + 'px';
+  els['size-preview'].style.background = state.tool === 'eraser' ? 'transparent' : 'var(--navy)';
+  els['size-preview'].style.border = state.tool === 'eraser' ? '2px solid var(--navy)' : 'none';
+}
+// 橡皮半径（以页面高度为单位）：1 档很细，10 档很粗
+function eraserRadius() { return 0.006 * state.eraserLevel; }
+function showEraserCursor(u, v) {
+  var r = eraserRadius();
+  var cur = els['eraser-cursor'];
+  cur.style.left = (u * 100) + '%';
+  cur.style.top = (v * 100) + '%';
+  cur.style.width = (2 * r / state.displayAspect * 100) + '%';
+  cur.style.height = (2 * r * 100) + '%';
+  cur.classList.remove('hidden');
+}
 function strokeWidthFrac() {
   var base = state.tool === 'highlight' ? 0.016 : 0.0022;
   return base * state.widthLevel;
@@ -436,7 +463,19 @@ els['page-box'].addEventListener('pointerdown', function (e) {
   }
 
   if (state.tool === 'eraser') {
-    eraseAt(pos.u, pos.v, annEl);
+    // 点在文字/签名上：整块删除（图片没法局部擦）；其余地方像笔一样拖着擦
+    if (annEl) {
+      pushHistory();
+      spec.annotations.splice(+annEl.dataset.idx, 1);
+      buildAnnLayer();
+      toast('已删除');
+      e.preventDefault();
+      return;
+    }
+    drag = { mode: 'erase', lastU: pos.u, lastV: pos.v, erased: false };
+    showEraserCursor(pos.u, pos.v);
+    eraseSegment(pos.u, pos.v, pos.u, pos.v);
+    els['page-box'].setPointerCapture(e.pointerId);
     e.preventDefault();
     return;
   }
@@ -475,7 +514,11 @@ els['page-box'].addEventListener('pointermove', function (e) {
   if (!drag) return;
   var pos = eventUV(e);
   var spec = currentPage();
-  if (drag.mode === 'draw') {
+  if (drag.mode === 'erase') {
+    showEraserCursor(pos.u, pos.v);
+    eraseSegment(drag.lastU, drag.lastV, pos.u, pos.v);
+    drag.lastU = pos.u; drag.lastV = pos.v;
+  } else if (drag.mode === 'draw') {
     var pts = drag.stroke.points;
     var last = pts[pts.length - 1];
     if (Math.hypot(pos.u - last[0], pos.v - last[1]) > 0.0015) {
@@ -504,6 +547,8 @@ function endDrag() {
   if (drag.mode === 'draw') {
     currentPage().annotations.push(drag.stroke);
     drawInk();
+  } else if (drag.mode === 'erase') {
+    els['eraser-cursor'].classList.add('hidden');
   } else if (!drag.moved) {
     state.history.pop(); // 只是点选，没有真的移动，撤掉刚压入的历史
     updateUndoBtn();
@@ -513,31 +558,30 @@ function endDrag() {
 els['page-box'].addEventListener('pointerup', endDrag);
 els['page-box'].addEventListener('pointercancel', endDrag);
 
-function eraseAt(u, v, annEl) {
+// 沿拖动轨迹擦除：只去掉橡皮碰到的那一段，笔画会被擦断成几段保留下来
+function eraseSegment(u1, v1, u2, v2) {
   var spec = currentPage();
-  if (annEl) {
-    pushHistory();
-    spec.annotations.splice(+annEl.dataset.idx, 1);
-    buildAnnLayer();
-    toast('已删除');
-    return;
-  }
-  // 找离点击最近的笔画
-  var best = -1, bestDist = 0.03;
-  spec.annotations.forEach(function (ann, idx) {
-    if (ann.type !== 'stroke') return;
-    ann.points.forEach(function (p) {
-      var d = Math.hypot((p[0] - u) * state.displayAspect, p[1] - v);
-      if (d < bestDist) { bestDist = d; best = idx; }
+  var r = eraserRadius();
+  var changed = false;
+  var next = [];
+  spec.annotations.forEach(function (ann) {
+    if (ann.type !== 'stroke') { next.push(ann); return; }
+    // 半个笔画宽度也算碰到，擦起来更跟手
+    var hitR = r + (ann.widthFrac * state.displayAspect) / 2;
+    var res = PdfCore.eraseStrokePoints(ann.points, [u1, v1], [u2, v2], hitR, state.displayAspect);
+    if (!res.erased) { next.push(ann); return; }
+    changed = true;
+    res.runs.forEach(function (run) {
+      next.push({ type: 'stroke', tool: ann.tool, color: ann.color, widthFrac: ann.widthFrac, points: run });
     });
   });
-  if (best >= 0) {
-    pushHistory();
-    spec.annotations.splice(best, 1);
+  if (changed) {
+    if (drag && drag.mode === 'erase' && !drag.erased) {
+      pushHistory(); // 一次拖擦只记一步撤销，且擦到东西才记
+      drag.erased = true;
+    }
+    spec.annotations = next;
     drawInk();
-    toast('已擦掉一笔');
-  } else {
-    toast('点在批注上就能删掉它');
   }
 }
 
