@@ -159,12 +159,25 @@ body[data-tool="select"] .page-box:active{cursor:grabbing}
 #thumb-grid{
   display:grid; grid-template-columns:repeat(auto-fill,minmax(100px,1fr));
   gap:14px; margin-top:8px;
+  -webkit-touch-callout:none; -webkit-user-select:none; user-select:none;
 }
+#thumb-grid.dragging{touch-action:none}
+#thumb-grid.dragging .thumb{transition:transform .18s ease; will-change:transform}
 .thumb{text-align:center; font-size:12px; color:var(--muted)}
 .thumb .thumb-box{
   position:relative; background:#fff; border:2px solid var(--line); border-radius:8px;
   overflow:hidden; aspect-ratio:3/4; display:flex; align-items:center; justify-content:center;
+  touch-action:pan-y; -webkit-touch-callout:none;
 }
+/* 长按拖动：原位留虚线占位，克隆浮起跟随手指 */
+.thumb.drag-source>*{visibility:hidden}
+.thumb.drag-source .thumb-box{visibility:visible; border-style:dashed; border-color:var(--gold); background:rgba(212,160,32,.08)}
+.thumb-drag-clone{
+  position:fixed; z-index:60; pointer-events:none; margin:0;
+  transform:scale(1.05) rotate(-1deg);
+  filter:drop-shadow(0 10px 18px rgba(27,42,94,.35));
+}
+.thumb-drag-clone .thumb-box{border-color:var(--gold)}
 .thumb.current .thumb-box{border-color:var(--gold)}
 .thumb canvas{max-width:100%; max-height:100%}
 .thumb .check{position:absolute; top:5px; left:5px; width:22px; height:22px; accent-color:var(--navy)}

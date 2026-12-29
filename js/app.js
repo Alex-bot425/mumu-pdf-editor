@@ -1932,7 +1932,190 @@ document.querySelectorAll('.modal').forEach(function (m) {
   });
 });
 
-async function buildThumbs() {
+// 提取勾选状态只存在于 DOM，调序/删除重建缩略图前先按页面对象记下，
+// 重建后恢复，勾选就跟着页面走而不是留在原位置
+function checkedThumbSpecs() {
+  var out = [];
+  els['thumb-grid'].querySelectorAll('.check').forEach(function (c, i) {
+    if (c.checked && state.pages[i]) out.push(state.pages[i]);
+  });
+  return out;
+}
+
+/* ---------- 长按拖动调序 ----------
+   长按约 350ms 浮起克隆跟随手指，原位留虚线占位，其余项平滑让位；
+   移动超阈值则取消长按计时，正常滚动弹窗不误触发。 */
+var thumbDrag = null;          // 进行中的拖动
+var suppressThumbClick = false; // 长按/拖动松手后的 click 不跳页
+els['thumb-grid'].addEventListener('contextmenu', function (e) { e.preventDefault(); });
+els['thumb-grid'].addEventListener('dragstart', function (e) { e.preventDefault(); });
+
+function attachThumbDrag(wrap, box, idx) {
+  box.addEventListener('pointerdown', function (e) {
+    if (thumbDrag) return;
+    if (e.button !== undefined && e.button !== 0) return; // 只认左键/触摸
+    if (e.target.closest && e.target.closest('button,input')) return; // 勾选框上不拖
+    var pointerId = e.pointerId;
+    var startX = e.clientX, startY = e.clientY, lastX = startX, lastY = startY;
+    var timer = setTimeout(function () {
+      cleanup();
+      startThumbDrag(wrap, box, idx, pointerId, lastX, lastY);
+    }, 350);
+    function cleanup() {
+      clearTimeout(timer);
+      box.removeEventListener('pointermove', onMove);
+      box.removeEventListener('pointerup', cleanup);
+      box.removeEventListener('pointercancel', cleanup);
+    }
+    function onMove(ev) {
+      if (ev.pointerId !== pointerId) return;
+      lastX = ev.clientX; lastY = ev.clientY;
+      // 长按成立前移动超阈值 = 在滚动弹窗，取消计时
+      if (Math.abs(lastX - startX) > 10 || Math.abs(lastY - startY) > 10) cleanup();
+    }
+    box.addEventListener('pointermove', onMove);
+    box.addEventListener('pointerup', cleanup);
+    box.addEventListener('pointercancel', cleanup);
+  });
+}
+
+function startThumbDrag(wrap, box, idx, pointerId, x, y) {
+  var grid = els['thumb-grid'];
+  var items = Array.prototype.slice.call(grid.children);
+  if (items[idx] !== wrap) return; // 清单已重建，作废
+  var rects = items.map(function (el) {
+    var r = el.getBoundingClientRect();
+    return { left: r.left, top: r.top, width: r.width, height: r.height };
+  });
+  var sheet = grid.closest ? grid.closest('.modal-sheet') : null;
+  // 克隆浮起跟随手指（canvas 克隆不带画面，要手动拷贝）
+  var clone = wrap.cloneNode(true);
+  clone.className = 'thumb thumb-drag-clone';
+  clone.style.left = rects[idx].left + 'px';
+  clone.style.top = rects[idx].top + 'px';
+  clone.style.width = rects[idx].width + 'px';
+  clone.style.height = rects[idx].height + 'px';
+  var srcCanvas = wrap.querySelector('canvas');
+  var dstCanvas = clone.querySelector('canvas');
+  if (srcCanvas && dstCanvas) {
+    dstCanvas.width = srcCanvas.width; dstCanvas.height = srcCanvas.height;
+    try { dstCanvas.getContext('2d').drawImage(srcCanvas, 0, 0); } catch (err) { /* 忽略 */ }
+  }
+  document.body.appendChild(clone);
+  wrap.classList.add('drag-source');
+  grid.classList.add('dragging');
+  suppressThumbClick = true;
+  if (navigator.vibrate) navigator.vibrate(10);
+  try { box.setPointerCapture(pointerId); } catch (err) { /* 老浏览器 */ }
+  thumbDrag = {
+    from: idx, target: idx, items: items, rects: rects, wrap: wrap, box: box,
+    clone: clone, pointerId: pointerId, sheet: sheet,
+    scroll0: sheet ? sheet.scrollTop : 0,
+    offsetX: x - rects[idx].left, offsetY: y - rects[idx].top,
+    lastX: x, lastY: y, raf: 0
+  };
+  document.addEventListener('touchmove', thumbDragTouchMove, { passive: false });
+  window.addEventListener('pointermove', thumbDragMove);
+  window.addEventListener('pointerup', thumbDragUp);
+  window.addEventListener('pointercancel', thumbDragCancel);
+  updateThumbDrag(x, y);
+  thumbDrag.raf = requestAnimationFrame(thumbDragAutoScroll);
+}
+
+function thumbDragTouchMove(e) { if (thumbDrag) e.preventDefault(); } // 拖动时不让弹窗滚动抢手势
+
+function thumbDragMove(e) {
+  if (!thumbDrag || e.pointerId !== thumbDrag.pointerId) return;
+  thumbDrag.lastX = e.clientX; thumbDrag.lastY = e.clientY;
+  updateThumbDrag(e.clientX, e.clientY);
+}
+function thumbDragUp(e) {
+  if (!thumbDrag || e.pointerId !== thumbDrag.pointerId) return;
+  finishThumbDrag(true);
+}
+function thumbDragCancel(e) {
+  if (!thumbDrag || e.pointerId !== thumbDrag.pointerId) return;
+  finishThumbDrag(false); // 系统打断：恢复原状，不调序
+}
+
+// 手指靠近弹窗上下边缘时自动滚动，方便拖到远处
+function thumbDragAutoScroll() {
+  if (!thumbDrag) return;
+  var d = thumbDrag;
+  if (d.sheet) {
+    var r = d.sheet.getBoundingClientRect();
+    var edge = 56, speed = 0;
+    if (d.lastY < r.top + edge) speed = -Math.ceil((r.top + edge - d.lastY) / 4);
+    else if (d.lastY > r.bottom - edge) speed = Math.ceil((d.lastY - (r.bottom - edge)) / 4);
+    if (speed) {
+      d.sheet.scrollTop += speed;
+      updateThumbDrag(d.lastX, d.lastY); // 滚动后落点重算
+    }
+  }
+  d.raf = requestAnimationFrame(thumbDragAutoScroll);
+}
+
+function updateThumbDrag(x, y) {
+  var d = thumbDrag;
+  d.clone.style.left = (x - d.offsetX) + 'px';
+  d.clone.style.top = (y - d.offsetY) + 'px';
+  // 落点 = 中心离手指最近的格子（格子位置要扣掉自动滚动的位移）
+  var dy = d.sheet ? d.sheet.scrollTop - d.scroll0 : 0;
+  var best = d.from, bestDist = Infinity;
+  d.rects.forEach(function (r, i) {
+    var cx = r.left + r.width / 2, cy = r.top - dy + r.height / 2;
+    var dist = (cx - x) * (cx - x) + (cy - y) * (cy - y);
+    if (dist < bestDist) { bestDist = dist; best = i; }
+  });
+  if (best === d.target) return;
+  d.target = best;
+  // 其余项平滑让位到新格子，占位框移到落点
+  d.items.forEach(function (el, i) {
+    var slot = i;
+    if (i === d.from) slot = d.target;
+    else if (d.from < d.target && i > d.from && i <= d.target) slot = i - 1;
+    else if (d.from > d.target && i >= d.target && i < d.from) slot = i + 1;
+    var dx = d.rects[slot].left - d.rects[i].left;
+    var dyy = d.rects[slot].top - d.rects[i].top;
+    el.style.transform = (dx || dyy) ? 'translate(' + dx + 'px,' + dyy + 'px)' : '';
+  });
+}
+
+function finishThumbDrag(commit) {
+  var d = thumbDrag;
+  thumbDrag = null;
+  cancelAnimationFrame(d.raf);
+  document.removeEventListener('touchmove', thumbDragTouchMove, { passive: false });
+  window.removeEventListener('pointermove', thumbDragMove);
+  window.removeEventListener('pointerup', thumbDragUp);
+  window.removeEventListener('pointercancel', thumbDragCancel);
+  if (d.clone.parentNode) d.clone.parentNode.removeChild(d.clone);
+  d.wrap.classList.remove('drag-source');
+  var grid = els['thumb-grid'];
+  // 松手后 click 若没来（cancel 等），别让抑制标志吃掉下一次点按
+  setTimeout(function () { suppressThumbClick = false; }, 400);
+  if (!commit || d.target === d.from) {
+    // 恢复原状：清掉让位 transform，借过渡动画滑回去，不记撤销
+    d.items.forEach(function (el) { el.style.transform = ''; });
+    setTimeout(function () { grid.classList.remove('dragging'); }, 200);
+    return;
+  }
+  var checked = checkedThumbSpecs(); // 调序前记下勾选（DOM 还是旧顺序）
+  pushHistory();
+  var moved = state.pages.splice(d.from, 1)[0];
+  state.pages.splice(d.target, 0, moved);
+  if (state.current === d.from) state.current = d.target;
+  else if (d.from < d.target && state.current > d.from && state.current <= d.target) state.current--;
+  else if (d.from > d.target && state.current >= d.target && state.current < d.from) state.current++;
+  state.selectedAnn = -1;
+  state.selectedPage = -1;
+  grid.classList.remove('dragging');
+  buildThumbs(checked);
+  renderPage('current');
+  toast('已移到第 ' + (d.target + 1) + ' 页');
+}
+
+async function buildThumbs(checkedSpecs) {
   var grid = els['thumb-grid'];
   grid.innerHTML = '';
   for (var i = 0; i < state.pages.length; i++) {
@@ -1941,7 +2124,8 @@ async function buildThumbs() {
       var wrap = document.createElement('div');
       wrap.className = 'thumb' + (idx === state.current ? ' current' : '');
       wrap.innerHTML =
-        '<div class="thumb-box"><input type="checkbox" class="check" aria-label="选中第' + (idx + 1) + '页"></div>' +
+        '<div class="thumb-box"><input type="checkbox" class="check" aria-label="选中第' + (idx + 1) + '页"' +
+        (checkedSpecs && checkedSpecs.indexOf(spec) >= 0 ? ' checked' : '') + '></div>' +
         '<div>第 ' + (idx + 1) + ' 页' + (spec.rotation ? ' · ' + spec.rotation + '°' : '') + '</div>' +
         '<div class="thumb-btns">' +
         '<button data-act="left" ' + (idx === 0 ? 'disabled' : '') + '>←</button>' +
@@ -1950,10 +2134,13 @@ async function buildThumbs() {
         '<button data-act="right" ' + (idx === state.pages.length - 1 ? 'disabled' : '') + '>→</button>' +
         '</div>';
       wrap.querySelector('.check').addEventListener('click', function (e) { e.stopPropagation(); });
-      wrap.querySelector('.thumb-box').addEventListener('click', function () {
+      var box = wrap.querySelector('.thumb-box');
+      box.addEventListener('click', function () {
+        if (suppressThumbClick) { suppressThumbClick = false; return; } // 长按拖动松手不跳页
         els['pages-modal'].classList.add('hidden');
         gotoPage(idx);
       });
+      attachThumbDrag(wrap, box, idx);
       wrap.querySelectorAll('.thumb-btns button').forEach(function (b) {
         b.addEventListener('click', function () { thumbAction(idx, b.dataset.act); });
       });
@@ -1990,6 +2177,7 @@ function rotateAnnotations(spec, pageAspectBefore) {
 }
 
 async function thumbAction(idx, act) {
+  var checked = checkedThumbSpecs();
   if (act === 'del') {
     if (state.pages.length === 1) { toast('只剩一页了，不能再删'); return; }
     pushHistory();
@@ -2019,7 +2207,7 @@ async function thumbAction(idx, act) {
   }
   state.selectedAnn = -1;
   state.selectedPage = -1;
-  buildThumbs();
+  buildThumbs(checked);
   renderPage('current');
 }
 
