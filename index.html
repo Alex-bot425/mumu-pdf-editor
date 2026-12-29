@@ -53,6 +53,7 @@
       <p>批注、荧光笔、加文字、手写签名、合并拆分页面，都可以在这里完成。</p>
       <button id="btn-open-empty" class="btn primary big">选择 PDF 文件</button>
       <button id="btn-scan-empty" class="btn big">📷 拍照扫描成 PDF</button>
+      <button id="btn-gallery-empty" class="btn big">🖼 从图库选照片</button>
       <p class="privacy">🔒 文件只在你的手机浏览器里处理，不上传任何服务器。</p>
     </div>
   </section>
@@ -118,7 +119,22 @@
 </div>
 
 
-<!-- 拍照扫描 -->
+<!-- 扫描来源选择（顶栏「扫描」打开，不挤顶栏） -->
+<div id="scan-source-modal" class="modal hidden">
+  <div class="modal-sheet">
+    <div class="modal-head">
+      <h2>扫描成 PDF</h2>
+      <button class="icon-btn modal-close" data-close="scan-source-modal">✕</button>
+    </div>
+    <p class="modal-tip">照片只在你的手机浏览器里处理，不上传任何服务器。从图库选可以一次多选，逐张预览确认。</p>
+    <div class="scan-source-actions">
+      <button id="btn-scan-source-camera" class="btn primary big">📷 拍照扫描</button>
+      <button id="btn-scan-source-gallery" class="btn big">🖼 从图库选照片（可多选）</button>
+    </div>
+  </div>
+</div>
+
+<!-- 拍照 / 图库扫描预览 -->
 <div id="scan-modal" class="modal hidden">
   <div class="modal-sheet">
     <div class="modal-head">
@@ -153,10 +169,14 @@
       <button id="btn-scan-crop" class="btn small">自动裁边：开</button>
       <button id="btn-scan-manual" class="btn small">手动裁边</button>
       <button id="btn-scan-dewarp" class="btn small">书页拉直：开</button>
+      <button id="btn-scan-gallery-add" class="btn small">🖼 从图库加</button>
     </div>
     <div class="modal-actions">
       <button id="btn-scan-retake" class="btn">重拍这张</button>
       <button id="btn-scan-more" class="btn">再拍一张</button>
+    </div>
+    <div class="modal-actions hidden" id="scan-next-row">
+      <button id="btn-scan-next" class="btn primary">下一张</button>
     </div>
     <div class="modal-actions">
       <button id="btn-scan-cancel" class="btn">取消</button>
@@ -235,6 +255,7 @@
 
 <input type="file" id="file-input" accept="application/pdf,.pdf" multiple class="hidden">
 <input type="file" id="scan-input" accept="image/*" capture="environment" class="hidden">
+<input type="file" id="gallery-input" accept="image/*" multiple class="hidden">
 <input type="file" id="merge-input" accept="application/pdf,.pdf" multiple class="hidden">
 
 <script src="vendor/pdf.min.js"></script>

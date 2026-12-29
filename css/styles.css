@@ -225,6 +225,9 @@ body[data-tool="select"] .page-box:active{cursor:grabbing}
 #scan-preview{width:100%; max-height:50vh; object-fit:contain; background:#eee; border-radius:12px; border:1px solid var(--line)}
 .scan-modes{display:flex; gap:8px; margin-top:12px; flex-wrap:wrap}
 .scan-mode.active,#btn-scan-crop.active{background:var(--navy); color:#fff}
+/* 扫描来源选择：两个大按钮竖排，方便点按 */
+.scan-source-actions{display:flex; flex-direction:column; gap:10px; margin-top:14px}
+.scan-source-actions .btn.big{display:block; width:100%}
 
 /* 手动裁边编辑器 */
 #scan-crop-stage{position:relative; margin-top:8px; border-radius:12px; overflow:hidden; background:#eee; border:1px solid var(--line); touch-action:none}

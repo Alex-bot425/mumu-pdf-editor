@@ -35,8 +35,9 @@ var docSeq = 0;
 
 function $(id) { return document.getElementById(id); }
 var els = {};
-['btn-open','btn-pages','btn-export','btn-open-empty','file-input','merge-input','btn-home','btn-scan','btn-scan-empty','scan-input',
- 'scan-modal','scan-preview','scan-count','btn-scan-rotate','btn-scan-crop','btn-scan-manual','btn-scan-dewarp','btn-scan-retake','btn-scan-more','btn-scan-cancel','btn-scan-done',
+['btn-open','btn-pages','btn-export','btn-open-empty','file-input','merge-input','btn-home','btn-scan','btn-scan-empty','btn-gallery-empty','scan-input','gallery-input',
+ 'scan-source-modal','btn-scan-source-camera','btn-scan-source-gallery',
+ 'scan-modal','scan-preview','scan-count','btn-scan-rotate','btn-scan-crop','btn-scan-manual','btn-scan-dewarp','btn-scan-gallery-add','btn-scan-retake','btn-scan-more','scan-next-row','btn-scan-next','btn-scan-cancel','btn-scan-done',
  'scan-crop-editor','scan-crop-stage','scan-crop-img','scan-crop-poly','btn-scan-crop-clear','btn-scan-crop-cancel','btn-scan-crop-done',
  'empty','stage','loading','btn-viewmode',
  'docbar','filename','btn-prev','btn-next','page-indicator',
@@ -398,10 +399,15 @@ function goHome() {
 }
 els['btn-home'].addEventListener('click', goHome);
 
-/* ---------- 拍照扫描 ----------
-   点扫描打开后置摄像头拍照，照片在本机做扫描增强（彩色/黑白/原图），
-   可连拍多页，最后生成 PDF：没打开文档时新建，正在编辑时追加到当前文档末尾。 */
+/* ---------- 拍照 / 图库扫描 ----------
+   拍照打开后置摄像头；图库可一次多选，逐张进同一个预览确认。
+   照片在本机做扫描增强（彩色/黑白/原图），不上传。最后生成 PDF：
+   没打开文档时新建，正在编辑时追加到当前文档末尾。
+   状态机：scanPages 已确认页；scanCurrentUrl 当前预览页；
+   scanQueue 还没预览的图库文件；相机与图库可混排（图库批次里可再拍一张，
+   预览里也可「从图库加」追加到队列）。 */
 var scanPages = [];        // 已确认的扫描页（JPEG dataURL）
+var scanPageMeta = [];     // 与 scanPages 平行：{source, galleryPos}，恢复当前页时还原来源/序号
 var scanRawCanvas = null;  // 当前照片原图
 var scanRotation = 0;
 var scanMode = 'bw';       // 默认强黑白：纯白底、纯黑字，像专业扫描仪
@@ -409,25 +415,108 @@ var scanAutoCrop = true;   // 自动找纸边+透视拉正，默认开
 var scanDewarp = true;     // 书页拉直（弯曲文字行校正成水平），默认开，与裁边开关独立
 var scanManualQuad = null; // 手动裁边四角（归一化），优先于自动检测；新照片重置
 var scanCurrentUrl = null;
+var scanCurrentSource = null; // 当前页来源：'camera' | 'gallery' | null
+var scanCurrentGalleryPos = 0; // 当前图库照片是本批第几张（1 起）；相机页为 0
+var scanQueue = [];        // 待逐张预览的图库文件（File 数组，不含当前张）
+var scanGalleryTotal = 0;  // 本批图库总数（含当前/已确认/已跳过；追加时累加）
+var scanGallerySeen = 0;   // 已从队列取出的图库张数（含解码失败跳过的）
+var scanPendingRestore = false; // 「再拍一张」已把当前页压入 scanPages，取消/失败时要弹回
+var scanLoading = false;   // 正在解码一张照片，防止连点「下一张」跳过预览
+var scanEpoch = 0;         // 批次代次：解码中途取消整批后，过期解码结果作废不重开弹窗
+var scanLoadSeq = 0;       // 解码序号：只有最新一次解码能清 scanLoading
 // 纸边检测缓存：同一张照片同一旋转角只检测一次，切换模式不重复算
 var scanQuadCache = { raw: null, rotation: -1, quad: null };
 
-function startScan() {
-  scanPages = [];
-  els['scan-input'].click();
+function resetScanState() {
+  scanEpoch++;
+  scanPages = []; scanPageMeta = [];
+  scanCurrentUrl = null; scanRawCanvas = null; scanManualQuad = null;
+  scanCurrentSource = null; scanCurrentGalleryPos = 0;
+  scanQueue = []; scanGalleryTotal = 0; scanGallerySeen = 0;
+  scanPendingRestore = false;
 }
-els['btn-scan'].addEventListener('click', startScan);
-els['btn-scan-empty'].addEventListener('click', startScan);
-els['btn-scan-retake'].addEventListener('click', function () { els['scan-input'].click(); });
-els['btn-scan-more'].addEventListener('click', function () {
-  if (scanCurrentUrl) scanPages.push(scanCurrentUrl);
-  scanCurrentUrl = null;
-  els['scan-input'].click();
-});
-els['btn-scan-cancel'].addEventListener('click', function () {
-  scanPages = []; scanCurrentUrl = null; scanRawCanvas = null; scanManualQuad = null;
+
+// 取消整批：已确认页、当前页、图库队列全清，不生成 PDF
+function cancelScan() {
+  resetScanState();
   closeScanCropEditor();
   els['scan-modal'].classList.add('hidden');
+  updateScanCount(); // 同步隐藏「下一张」，别留残留按钮状态
+}
+
+// 把当前预览页提交为已确认页（手动裁边编辑中先应用裁边）。
+// scanRawCanvas 保留：随后取消拍照/图库全失败时还要弹回这一页继续调。
+function commitCurrentScanPage() {
+  if (scanCropDraft) {
+    scanManualQuad = scanCropDraft;
+    closeScanCropEditor();
+    renderScanPreview();
+  }
+  if (!scanCurrentUrl) return false;
+  scanPages.push(scanCurrentUrl);
+  scanPageMeta.push({ source: scanCurrentSource, galleryPos: scanCurrentGalleryPos });
+  scanCurrentUrl = null;
+  return true;
+}
+
+// 把最后提交的一页弹回当前预览（取消拍照、拍照失败、图库剩余全失败时用），队列不受影响
+function restoreLastScanPage() {
+  if (!scanPages.length) return false;
+  scanCurrentUrl = scanPages.pop();
+  var meta = scanPageMeta.pop() || {};
+  scanCurrentSource = meta.source || null;
+  scanCurrentGalleryPos = meta.galleryPos || 0;
+  scanPendingRestore = false;
+  els['scan-preview'].src = scanCurrentUrl;
+  updateScanCount();
+  els['scan-modal'].classList.remove('hidden');
+  return true;
+}
+
+function startScan() { // 拍照扫描（新一批）
+  resetScanState();
+  els['scan-source-modal'].classList.add('hidden');
+  els['scan-input'].click();
+}
+function startGalleryScan() { // 从图库选照片（新一批，可多选）
+  resetScanState();
+  els['scan-source-modal'].classList.add('hidden');
+  els['gallery-input'].click();
+}
+// 顶栏「扫描」先选来源；首页两个大按钮各自直达
+els['btn-scan'].addEventListener('click', function () {
+  els['scan-source-modal'].classList.remove('hidden');
+});
+els['btn-scan-empty'].addEventListener('click', startScan);
+els['btn-gallery-empty'].addEventListener('click', startGalleryScan);
+els['btn-scan-source-camera'].addEventListener('click', startScan);
+els['btn-scan-source-gallery'].addEventListener('click', startGalleryScan);
+// 预览里追加图库照片：只入队，不动当前页，点「下一张」逐张预览
+els['btn-scan-gallery-add'].addEventListener('click', function () {
+  if (scanLoading) return;
+  els['gallery-input'].click();
+});
+els['btn-scan-retake'].addEventListener('click', function () {
+  if (scanLoading) return;
+  // 不提交当前页：拍到新照片才替换，取消拍照则当前页（图库或相机）原样保留
+  els['scan-input'].click();
+});
+els['btn-scan-more'].addEventListener('click', function () {
+  if (scanLoading) return;
+  if (commitCurrentScanPage()) scanPendingRestore = true;
+  els['scan-input'].click();
+});
+els['btn-scan-next'].addEventListener('click', async function () {
+  if (scanLoading || !scanQueue.length) return;
+  commitCurrentScanPage();
+  await loadNextGalleryPhoto();
+});
+els['btn-scan-cancel'].addEventListener('click', cancelScan);
+// 弹窗右上 ✕ 与点背景关闭也要取消整批（通用 data-close 只关弹窗，这里补清理）
+var scanCloseBtn = els['scan-modal'].querySelector('.modal-close');
+if (scanCloseBtn) scanCloseBtn.addEventListener('click', cancelScan);
+els['scan-modal'].addEventListener('click', function (e) {
+  if (e.target === els['scan-modal']) cancelScan();
 });
 els['btn-scan-rotate'].addEventListener('click', function () {
   closeScanCropEditor(); // 编辑中旋转会让角点坐标失效，先退出编辑
@@ -453,23 +542,99 @@ document.querySelectorAll('.scan-mode').forEach(function (b) {
   });
 });
 
-els['scan-input'].addEventListener('change', function (e) {
+els['scan-input'].addEventListener('change', async function (e) {
   var file = e.target.files[0];
   e.target.value = '';
   if (!file) {
-    // 取消拍照：如果已经拍了几页，回到预览继续；一张没有就结束
-    if (scanPages.length && !scanCurrentUrl) {
-      scanCurrentUrl = scanPages.pop();
-      els['scan-preview'].src = scanCurrentUrl;
-      updateScanCount();
-      els['scan-modal'].classList.remove('hidden');
-    }
+    // 取消拍照：「再拍一张」已提交的当前页弹回预览，图库队列原样保留；
+    // 重拍取消时当前页还在，不用动；一张没有就结束
+    if (scanPendingRestore) restoreLastScanPage();
     return;
   }
-  loadScanPhoto(file);
+  var ok = await loadScanPhoto(file, 'camera', 0);
+  if (ok === 'aborted') return; // 解码中途已取消整批，别再恢复/提示
+  if (!ok) {
+    toast(scanPhotoErrorText(file, false), 4500);
+    if (scanPendingRestore) restoreLastScanPage(); // 回到提交前的那页，可继续下一张/完成
+    else if (scanCurrentUrl) updateScanCount();   // 重拍失败：当前页还在预览里
+    else resetScanState();                        // 第一张就失败：整批结束
+  }
 });
 
-async function loadScanPhoto(file) {
+els['gallery-input'].addEventListener('change', async function (e) {
+  var files = Array.prototype.slice.call(e.target.files || []);
+  e.target.value = '';
+  if (!files.length) return; // 取消选图：新一批什么都没开始；预览里追加则当前页/队列不动
+  // 预览里「从图库加」时已有当前页/已确认页/队列，只入队；否则是新一批
+  var appending = !!(scanCurrentUrl || scanPages.length || scanQueue.length);
+  scanGalleryTotal += files.length;
+  scanQueue = scanQueue.concat(files);
+  if (appending) {
+    updateScanCount();
+    toast('已加入 ' + files.length + ' 张图库照片，点「下一张」逐张预览。', 3500);
+    return;
+  }
+  await loadNextGalleryPhoto();
+});
+
+// 解码失败的友好提示，区分格式不支持（HEIC 等）与文件损坏
+function isHeicFile(file) {
+  var name = (file && file.name || '').toLowerCase();
+  var type = (file && file.type || '').toLowerCase();
+  return /\.(heic|heif)$/.test(name) || type === 'image/heic' || type === 'image/heif';
+}
+function scanPhotoErrorText(file, skipped) {
+  var tail = skipped ? '，已跳过。' : '，换一张试试。';
+  if (isHeicFile(file)) {
+    return '这张是 HEIC/HEIF 格式，这个浏览器解不开' + tail +
+      '可以先在相册里把它转成 JPG 再选。';
+  }
+  if (file && file.type && file.type.indexOf('image/') !== 0) {
+    return '这个文件不是浏览器能打开的图片格式' + tail;
+  }
+  return '这张照片读不出来，可能是格式不支持或文件损坏' + tail;
+}
+function scanSkippedText(skipped) {
+  var heic = skipped.some(isHeicFile);
+  return '有 ' + skipped.length + ' 张照片格式不支持或读不出来，已跳过。' +
+    (heic ? '其中 HEIC/HEIF 可以先在相册里转成 JPG 再选。' : '');
+}
+
+// 从队列取下一张图库照片进预览；解码失败自动跳过下一张。
+// 剩余全失败：有已确认页就弹回上一张让用户完成生成；一张都没有则关弹窗结束整批。
+async function loadNextGalleryPhoto() {
+  var skipped = [];
+  while (scanQueue.length) {
+    var file = scanQueue.shift();
+    scanGallerySeen++;
+    var ok = await loadScanPhoto(file, 'gallery', scanGallerySeen);
+    if (ok === 'aborted') return false; // 解码中途已取消整批
+    if (ok) {
+      if (skipped.length) toast(scanSkippedText(skipped), 5000);
+      return true;
+    }
+    skipped.push(file);
+  }
+  if (skipped.length) {
+    toast(scanSkippedText(skipped) +
+      (scanPages.length ? '已回到上一张，可点「完成，生成 PDF」。' : '没有能打开的照片，请换 JPG/PNG 再试。'), 5500);
+  }
+  if (scanPages.length && !scanCurrentUrl) restoreLastScanPage();
+  else if (!scanCurrentUrl) {
+    resetScanState();
+    els['scan-modal'].classList.add('hidden');
+    updateScanCount();
+  }
+  return false;
+}
+
+// 解码一张照片（相机/图库共用）进预览。成功返回 true；失败返回 false 由调用方
+// 决定跳过/恢复/结束，这里不弹提示。EXIF 方向用 imageOrientation:'from-image'，
+// 老浏览器不支持该选项时回退普通解码。照片只在本机处理。
+async function loadScanPhoto(file, source, galleryPos) {
+  var epoch = scanEpoch;
+  var loadId = ++scanLoadSeq;
+  scanLoading = true;
   setLoading(true, '正在处理照片…');
   try {
     var bmp;
@@ -478,28 +643,60 @@ async function loadScanPhoto(file) {
     } catch (err) {
       bmp = await createImageBitmap(file);
     }
+    if (epoch !== scanEpoch) { // 解码期间取消了整批/开了新一批，这张作废
+      if (bmp.close) bmp.close();
+      return 'aborted';
+    }
     var maxDim = 2400; // 小字书页需要更高分辨率，检测仍在小图上做
     var scale = Math.min(1, maxDim / Math.max(bmp.width, bmp.height));
-    scanRawCanvas = document.createElement('canvas');
-    scanRawCanvas.width = Math.round(bmp.width * scale);
-    scanRawCanvas.height = Math.round(bmp.height * scale);
-    scanRawCanvas.getContext('2d').drawImage(bmp, 0, 0, scanRawCanvas.width, scanRawCanvas.height);
+    var raw = document.createElement('canvas');
+    raw.width = Math.round(bmp.width * scale);
+    raw.height = Math.round(bmp.height * scale);
+    raw.getContext('2d').drawImage(bmp, 0, 0, raw.width, raw.height);
     if (bmp.close) bmp.close();
+    // 解码成功才替换当前照片：失败时旧照片原样保留，才能弹回上一页继续调
+    scanRawCanvas = raw;
+    scanCurrentSource = source || 'camera';
+    scanCurrentGalleryPos = galleryPos || 0;
+    scanPendingRestore = false;
     scanRotation = 0;
-    scanManualQuad = null; // 新照片（重拍/再拍一张）重置手动裁边
+    scanManualQuad = null; // 新照片重置手动裁边
     closeScanCropEditor();
     renderScanPreview();
     els['scan-modal'].classList.remove('hidden');
+    return true;
   } catch (err) {
-    toast('这张照片读不出来，换一张试试', 4500);
+    return epoch !== scanEpoch ? 'aborted' : false;
   } finally {
-    setLoading(false);
+    if (loadId === scanLoadSeq) {
+      scanLoading = false;
+      setLoading(false);
+    }
   }
 }
 
 function updateScanCount() {
-  els['scan-count'].textContent = '已拍 ' + scanPages.length + ' 页，正在预览新的一页。' +
-    (state.pages.length ? '完成后会追加到当前文档末尾。' : '完成后生成新的 PDF。');
+  var text;
+  if (scanCurrentSource === 'gallery' && scanGalleryTotal > 1) {
+    text = '图库照片 第 ' + scanCurrentGalleryPos + ' / ' + scanGalleryTotal +
+      ' 张，已确认 ' + scanPages.length + ' 页。';
+  } else if (scanCurrentSource === 'gallery') {
+    text = '图库照片，已确认 ' + scanPages.length + ' 页，正在预览这一张。';
+  } else if (scanGalleryTotal > 0) {
+    // 混排：当前是相机照片，后面还有图库队列（或刚处理完图库批次）
+    text = '已确认 ' + scanPages.length + ' 页，正在预览新的一页。';
+  } else {
+    text = '已拍 ' + scanPages.length + ' 页，正在预览新的一页。';
+  }
+  if (scanQueue.length) {
+    text += '图库还剩 ' + scanQueue.length + ' 张待预览，点「下一张」继续；' +
+      '直接点「完成，生成 PDF」只生成到当前这张，剩余的不要了。';
+  }
+  text += state.pages.length ? '完成后会追加到当前文档末尾。' : '完成后生成新的 PDF。';
+  els['scan-count'].textContent = text;
+  // 队列还有下一张才显示「下一张」主按钮；最后一张/单张/纯拍照只用「完成」
+  els['scan-next-row'].classList.toggle('hidden', !scanQueue.length);
+  els['btn-scan-next'].textContent = '下一张（图库还剩 ' + scanQueue.length + ' 张）';
   document.querySelectorAll('.scan-mode').forEach(function (b) {
     b.classList.toggle('active', b.dataset.scanMode === scanMode);
   });
@@ -682,17 +879,20 @@ document.querySelectorAll('.scan-crop-handle').forEach(function (hd) {
 });
 
 els['btn-scan-done'].addEventListener('click', async function () {
+  if (scanLoading) return;
   if (scanCropDraft) { // 还在手动裁边编辑中就点完成：先应用裁边再生成
     scanManualQuad = scanCropDraft;
     closeScanCropEditor();
     renderScanPreview();
   }
+  // 只用已确认页 + 当前页；图库队列剩余的直接丢弃（中途完成）
   var pages = scanPages.slice();
   if (scanCurrentUrl) pages.push(scanCurrentUrl);
   if (!pages.length) return;
-  scanPages = []; scanCurrentUrl = null; scanRawCanvas = null; scanManualQuad = null;
+  resetScanState();
   closeScanCropEditor();
   els['scan-modal'].classList.add('hidden');
+  updateScanCount();
   setLoading(true, '正在生成扫描 PDF…');
   try {
     var doc = await PDFLib.PDFDocument.create();

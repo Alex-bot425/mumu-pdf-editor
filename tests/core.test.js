@@ -146,6 +146,69 @@ async function makeDoc(pageCount, presetRotationPage) {
     [{ x: 0.4, y: 0.4 }, { x: 0.6, y: 0.4 }, { x: 0.6, y: 0.6 }, { x: 0.4, y: 0.6 }], 225, 60, true);
   check('纸太小不裁 (null)', PdfCore.detectDocumentQuad(smallPaper.gray, 800, 1000) === null);
 
+  // --- 自动找纸边进阶场景：阴影/渐变/亮地板/小纸（400x500 小图，与 app 调用一致）---
+  function makeScene2(w, h, quad, opts) {
+    const o = Object.assign({ paper: 232, desk: 65, text: true }, opts || {});
+    const gray = new Float32Array(w * h);
+    const inside2 = (x, y) => {
+      let sg0 = 0;
+      for (let i = 0; i < 4; i++) {
+        const a = quad[i], b = quad[(i + 1) % 4];
+        const c = (b.x - a.x) * (y - a.y) - (b.y - a.y) * (x - a.x);
+        if (c) { const sg = c > 0 ? 1 : -1; if (!sg0) sg0 = sg; else if (sg !== sg0) return false; }
+      }
+      return true;
+    };
+    for (let y = 0; y < h; y++) {
+      for (let x = 0; x < w; x++) {
+        const u = x / (w - 1), v = y / (h - 1);
+        let val = o.desk;
+        if (quad && inside2(u, v)) {
+          val = o.paper;
+          if (o.text && y % 30 > 9 && y % 30 < 15 && x % 13 < 9) val = 45;
+          if (o.paperShade) val *= o.paperShade(u, v);
+        }
+        if (o.shade) val *= o.shade(u, v);
+        gray[y * w + x] = Math.max(0, Math.min(255, val));
+      }
+    }
+    return gray;
+  }
+  const truth2 = [{ x: 0.20, y: 0.12 }, { x: 0.85, y: 0.07 }, { x: 0.90, y: 0.89 }, { x: 0.13, y: 0.94 }];
+  function quadMaxErr(found, truthQ) {
+    if (!found) return Infinity;
+    return Math.max.apply(null, found.map((p, i) => Math.hypot(p.x - truthQ[i].x, p.y - truthQ[i].y)));
+  }
+  // 半边阴影：全局阈值只能圈住亮半边，靠自适应阈值/低阈值找整张
+  const shadowScene = makeScene2(400, 500, truth2,
+    { paperShade: (u, v) => (u + v * 0.3 > 0.62 ? 0.5 : 1) });
+  check('半边阴影能检出整张纸 (maxErr ' +
+    quadMaxErr(PdfCore.detectDocumentQuad(shadowScene, 400, 500), truth2).toFixed(4) + ')',
+    quadMaxErr(PdfCore.detectDocumentQuad(shadowScene, 400, 500), truth2) < 0.03);
+  // 强光照渐变：左暗右亮，纸面亮度跨度与桌面重叠
+  const gradientScene = makeScene2(400, 500, truth2,
+    { desk: 115, shade: (u) => 0.5 + 0.6 * u });
+  check('强光照渐变能检出整张纸 (maxErr ' +
+    quadMaxErr(PdfCore.detectDocumentQuad(gradientScene, 400, 500), truth2).toFixed(4) + ')',
+    quadMaxErr(PdfCore.detectDocumentQuad(gradientScene, 400, 500), truth2) < 0.03);
+  // 极亮地板接近纸色：内外亮度用分位数、逐边对比用稳健估计才不误拒
+  const brightFloorScene = makeScene2(400, 500, truth2, { desk: 205, paper: 240 });
+  check('极亮地板能检出纸 (maxErr ' +
+    quadMaxErr(PdfCore.detectDocumentQuad(brightFloorScene, 400, 500), truth2).toFixed(4) + ')',
+    quadMaxErr(PdfCore.detectDocumentQuad(brightFloorScene, 400, 500), truth2) < 0.03);
+  // 纸占比较小（约 27%）也应检出
+  const smallTruth = [{ x: 0.28, y: 0.22 }, { x: 0.74, y: 0.19 }, { x: 0.77, y: 0.78 }, { x: 0.25, y: 0.81 }];
+  const smallScene = makeScene2(400, 500, smallTruth, {});
+  check('小占比纸能检出 (maxErr ' +
+    quadMaxErr(PdfCore.detectDocumentQuad(smallScene, 400, 500), smallTruth).toFixed(4) + ')',
+    quadMaxErr(PdfCore.detectDocumentQuad(smallScene, 400, 500), smallTruth) < 0.03);
+  // 亮窗户带窗框：不是纸，不误裁
+  const windowScene = makeScene2(400, 500,
+    [{ x: 0.18, y: 0.12 }, { x: 0.84, y: 0.10 }, { x: 0.86, y: 0.80 }, { x: 0.16, y: 0.82 }],
+    { paper: 245, desk: 55, text: false,
+      paperShade: (u, v) => (Math.abs(u - 0.51) < 0.018 || Math.abs(v - 0.46) < 0.015 ? 0.25 : 1) });
+  check('亮窗户带窗框不误裁 (null)', PdfCore.detectDocumentQuad(windowScene, 400, 500) === null);
+
   // --- 扫描增强：强黑白 / 彩色去黄（合成场景） ---
   // 黄纸（230,210,160）带渐变阴影 + 淡字（norm~0.6）+ 红章
   function makePaper(w, h) {
@@ -255,6 +318,23 @@ async function makeDoc(pageCount, presetRotationPage) {
     }
   }
   check('书页拉直：照片类内容原样返回', PdfCore.dewarpPage(photo, 800, 1000) === photo);
+
+  // 大弯曲/整体倾斜：行距自适应搜索范围 + 中值平滑场 + 三遍迭代残差
+  const bigBent = makeTextPage(800, 1000, (x) => 22 * Math.sin(x / 800 * Math.PI * 2));
+  const bigBefore = rowConcentration(bigBent, 800, 1000);
+  const bigAfter = rowConcentration(PdfCore.dewarpPage(bigBent, 800, 1000), 800, 1000);
+  check('书页拉直：大弯曲 sin22 集中度提升 > 1.8 倍 (' +
+    bigBefore.toFixed(2) + ' -> ' + bigAfter.toFixed(2) + ')', bigAfter > bigBefore * 1.8);
+  const tilted = makeTextPage(800, 1000, (x) => 25 * (x / 800 - 0.5));
+  const tiltBefore = rowConcentration(tilted, 800, 1000);
+  const tiltAfter = rowConcentration(PdfCore.dewarpPage(tilted, 800, 1000), 800, 1000);
+  check('书页拉直：整体倾斜 25px 集中度提升 > 2 倍 (' +
+    tiltBefore.toFixed(2) + ' -> ' + tiltAfter.toFixed(2) + ')', tiltAfter > tiltBefore * 2);
+  const hugeBent = makeTextPage(800, 1000, (x) => 34 * Math.sin(x / 800 * Math.PI * 2));
+  const hugeBefore = rowConcentration(hugeBent, 800, 1000);
+  const hugeAfter = rowConcentration(PdfCore.dewarpPage(hugeBent, 800, 1000), 800, 1000);
+  check('书页拉直：特大弯曲 sin34 集中度提升 > 1.8 倍 (' +
+    hugeBefore.toFixed(2) + ' -> ' + hugeAfter.toFixed(2) + ')', hugeAfter > hugeBefore * 1.8);
 
   // --- 页面手势数学：平移 / 捏合缩放 / 锚点 ---
   check('平移：手指右拖 40px，scrollLeft 减小 40',
