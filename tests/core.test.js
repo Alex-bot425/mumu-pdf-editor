@@ -208,6 +208,29 @@ async function makeDoc(pageCount, presetRotationPage) {
     { paper: 245, desk: 55, text: false,
       paperShade: (u, v) => (Math.abs(u - 0.51) < 0.018 || Math.abs(v - 0.46) < 0.015 ? 0.25 : 1) });
   check('亮窗户带窗框不误裁 (null)', PdfCore.detectDocumentQuad(windowScene, 400, 500) === null);
+  // 满幅书页 + 左侧书脊阴影渐变 + 底部渐暗（真机切字场景）：阴影边界不能
+  // 被当纸边切掉左列字；要么不裁（null 用整图），要么四角包含全部文字。
+  const spineScene = (() => {
+    const w = 400, h = 533, g = new Float32Array(w * h);
+    for (let y = 0; y < h; y++) for (let x = 0; x < w; x++) {
+      const u = x / (w - 1), v = y / (h - 1);
+      let shade = 0.40 + 0.60 * Math.min(1, u / 0.38);
+      shade *= 1 - 0.35 * Math.max(0, (v - 0.75) / 0.25);
+      let val = 235 * shade;
+      const inCol = (u > 0.05 && u < 0.45) || (u > 0.55 && u < 0.93);
+      if (inCol && v > 0.04 && v < 0.97 && y % 26 > 8 && y % 26 < 15 && x % 11 < 8) {
+        val = 45 * shade + 10;
+      }
+      g[y * w + x] = Math.max(0, Math.min(255, val));
+    }
+    return g;
+  })();
+  const spineQuad = PdfCore.detectDocumentQuad(spineScene, 400, 533);
+  check('满幅书页+书脊阴影不切字 (quad=' +
+    (spineQuad ? spineQuad.map((p) => p.x.toFixed(2) + ',' + p.y.toFixed(2)).join(' ') : 'null') + ')',
+    spineQuad === null ||
+    (Math.max(spineQuad[0].x, spineQuad[3].x) < 0.05 &&
+     Math.min(spineQuad[2].y, spineQuad[3].y) > 0.97));
 
   // --- 扫描增强：强黑白 / 彩色去黄（合成场景） ---
   // 黄纸（230,210,160）带渐变阴影 + 淡字（norm~0.6）+ 红章

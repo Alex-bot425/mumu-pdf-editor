@@ -960,8 +960,150 @@
       var ct = Math.round(thr - f * (thr - darkMean));
       if (ct < thr - 8 && ct > 8 && candThrs.indexOf(ct) < 0) candThrs.push(ct);
     });
+    // 墨迹感知防切字：书页占满画面、书脊阴影渐变时，亮连通域只圈住亮半页，
+    // 阴影边界被当成纸边，裁下去会切掉整列字（真机实测）。每个候选四边形
+    // 都要过这一关：边外侧紧贴的窄带里若有成片文字墨迹，说明这条边切在
+    // 纸面内部，逐级向外扩展该边直至带内无墨或贴到画面边；扩得太多、
+    // 扩完几乎满幅就整候选否决（返回整图，宁可多留边绝不切字）。
+    // 墨迹用形态学黑帽（闭运算-原图）提取：只认细笔画，深色桌面、阴影
+    // 渐变这类大面积暗区不会被误判为墨迹，真纸边外侧墨迹占比约 0，
+    // 切字边实测 0.14 以上，阈值取 0.015。
+    var inkMaskCache = null;
+    function getInkMask() {
+      if (inkMaskCache) return inkMaskCache;
+      var r = Math.max(3, Math.round(Math.min(dw, dh) / 90));
+      function morph(src, isMin) {
+        var tmp = new Float32Array(total);
+        for (var my = 0; my < dh; my++) {
+          var mOff = my * dw;
+          for (var mx = 0; mx < dw; mx++) {
+            var best = isMin ? Infinity : -Infinity;
+            var k0 = Math.max(0, mx - r), k1 = Math.min(dw - 1, mx + r);
+            for (var k = k0; k <= k1; k++) {
+              var v = src[mOff + k];
+              if (isMin ? v < best : v > best) best = v;
+            }
+            tmp[mOff + mx] = best;
+          }
+        }
+        var out = new Float32Array(total);
+        for (var oy = 0; oy < dh; oy++) {
+          var oOff = oy * dw;
+          var j0 = Math.max(0, oy - r), j1 = Math.min(dh - 1, oy + r);
+          for (var ox = 0; ox < dw; ox++) {
+            var best2 = isMin ? Infinity : -Infinity;
+            for (var j = j0; j <= j1; j++) {
+              var v2 = tmp[j * dw + ox];
+              if (isMin ? v2 < best2 : v2 > best2) best2 = v2;
+            }
+            out[oOff + ox] = best2;
+          }
+        }
+        return out;
+      }
+      var closedImg = morph(morph(img, false), true); // 灰度闭运算
+      var mask = new Uint8Array(total);
+      for (var ii = 0; ii < total; ii++) {
+        if (closedImg[ii] - img[ii] > 26) mask[ii] = 1;
+      }
+      inkMaskCache = mask;
+      return mask;
+    }
+    // 候选防切字处理：返回修正后的候选（quad/quadFrac/borderCorners/score 已更新），
+    // 切字且救不回来返回 null。
+    function guardAgainstCuttingText(res) {
+      var mask = getInkMask();
+      var minDim = Math.min(dw, dh);
+      var pts = res.quad.map(function (p) { return [p.x * (dw - 1), p.y * (dh - 1)]; });
+      var band = Math.max(8, 0.05 * minDim);
+      var step = Math.max(3, 0.015 * minDim);
+      var margin = 0.004 * minDim; // 每边先外扩一点余量，免得贴字边裁
+      var expanded = [0, 0, 0, 0];
+      function edgeGeom(e) {
+        var a = pts[e], b = pts[(e + 1) % 4];
+        var evx = b[0] - a[0], evy = b[1] - a[1];
+        var len = Math.hypot(evx, evy) || 1;
+        var cenX = (pts[0][0] + pts[1][0] + pts[2][0] + pts[3][0]) / 4;
+        var cenY = (pts[0][1] + pts[1][1] + pts[2][1] + pts[3][1]) / 4;
+        var nx = -evy / len, ny = evx / len;
+        if ((cenX - a[0]) * nx + (cenY - a[1]) * ny > 0) { nx = -nx; ny = -ny; }
+        return { a: a, b: b, evx: evx, evy: evy, len: len, nx: nx, ny: ny };
+      }
+      // 边外窄带墨迹占比：整边平均 + 分段最大值。切字可能只发生在边的一段
+      // （如左下角），整边平均会被稀释，必须分段看。
+      function bandInkFrac(e) {
+        var g = edgeGeom(e);
+        var segHit = [0, 0, 0, 0, 0, 0], segTot = [0, 0, 0, 0, 0, 0];
+        var steps = Math.max(8, Math.floor(g.len / 2));
+        for (var s = 0; s <= steps; s++) {
+          var t = 0.06 + 0.88 * s / steps;
+          var seg = Math.min(5, Math.floor(t * 6));
+          var px = g.a[0] + g.evx * t, py = g.a[1] + g.evy * t;
+          for (var d = 2; d <= band; d += 2) {
+            var x = Math.round(px + g.nx * d), y = Math.round(py + g.ny * d);
+            if (x < 0 || y < 0 || x >= dw || y >= dh) continue;
+            segTot[seg]++;
+            if (mask[y * dw + x]) segHit[seg]++;
+          }
+        }
+        var hit = 0, tot = 0, maxSeg = 0;
+        for (var si = 0; si < 6; si++) {
+          hit += segHit[si]; tot += segTot[si];
+          if (segTot[si] > 40) maxSeg = Math.max(maxSeg, segHit[si] / segTot[si]);
+        }
+        return { avg: tot ? hit / tot : 0, maxSeg: maxSeg };
+      }
+      function shiftEdge(e, dist) {
+        var g = edgeGeom(e);
+        [g.a, g.b].forEach(function (p) {
+          p[0] = Math.max(0, Math.min(dw - 1, p[0] + g.nx * dist));
+          p[1] = Math.max(0, Math.min(dh - 1, p[1] + g.ny * dist));
+        });
+      }
+      for (var e0 = 0; e0 < 4; e0++) shiftEdge(e0, margin);
+      for (var iter = 0; iter < 80; iter++) {
+        var moved = false;
+        for (var e = 0; e < 4; e++) {
+          var bf = bandInkFrac(e);
+          if (bf.avg <= 0.008 && bf.maxSeg <= 0.025) continue;
+          if (expanded[e] > 0.30 * minDim) return null; // 扩太远还切字，整候选放弃
+          var before = pts.map(function (p) { return p[0] + ',' + p[1]; }).join('|');
+          shiftEdge(e, step);
+          expanded[e] += step;
+          var after = pts.map(function (p) { return p[0] + ',' + p[1]; }).join('|');
+          if (before === after) return null; // 已贴画面边还切字，放弃裁剪用整图
+          moved = true;
+        }
+        if (!moved) break;
+      }
+      var area2 = 0;
+      for (var ai = 0; ai < 4; ai++) {
+        var an = pts[(ai + 1) % 4];
+        area2 += pts[ai][0] * an[1] - an[0] * pts[ai][1];
+      }
+      var quadFrac = Math.abs(area2) / 2 / total;
+      var quadOut = pts.map(function (p) {
+        return { x: Math.max(0, Math.min(1, p[0] / (dw - 1))),
+                 y: Math.max(0, Math.min(1, p[1] / (dh - 1))) };
+      });
+      var borderCorners = 0;
+      quadOut.forEach(function (p) {
+        if (p.x <= 0.002 || p.x >= 0.998 || p.y <= 0.002 || p.y >= 0.998) borderCorners++;
+      });
+      // 扩完几乎满幅/多角贴边：裁剪已无意义，整图更安全（不做透视扭曲）
+      if (quadFrac > 0.95 || (borderCorners >= 3 && quadFrac > 0.88)) return null;
+      var totalExpanded = expanded[0] + expanded[1] + expanded[2] + expanded[3];
+      res.quad = quadOut;
+      res.quadFrac = quadFrac;
+      res.borderCorners = borderCorners;
+      res.score -= totalExpanded / minDim * 0.5; // 扩得越多越可疑，让更干净的候选胜出
+      return res;
+    }
+
     var bestCand = null;
     function consider(res) {
+      if (!res) return;
+      res = guardAgainstCuttingText(res);
       if (res && (!bestCand || res.score > bestCand.score)) bestCand = res;
     }
     // 优秀候选：填充饱满、四边对比都强、面积像一页纸且不贴边，
