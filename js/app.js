@@ -140,9 +140,23 @@ async function openMain(file) {
   }
 }
 
+// 打开/合并重入锁：确认按钮连点、change 重复触发时，后一次直接忽略，
+// 避免同一批文件被处理两遍导致页面重复
+var fileOpBusy = false;
+
 // 多选打开：按清单顺序把所有文件合成一个文档；失败的逐个提示，其余照常打开
 async function openPdfFiles(files) {
-  if (files.length === 1) { openMain(files[0]); return; }
+  if (fileOpBusy) return;
+  fileOpBusy = true;
+  try {
+    await openPdfFilesInner(files);
+  } finally {
+    fileOpBusy = false;
+  }
+}
+
+async function openPdfFilesInner(files) {
+  if (files.length === 1) { await openMain(files[0]); return; }
   setLoading(true, '正在打开…');
   var allPages = [], okFiles = 0, failed = [], firstOkName = null;
   for (var i = 0; i < files.length; i++) {
@@ -178,6 +192,7 @@ async function openPdfFiles(files) {
    避免在系统文件选择器里误选一串文件直接进来 */
 var pendingMergeFiles = [];
 var pendingFileMode = 'merge'; // 'open' 打开 | 'merge' 合并
+var fileConfirmShowing = false; // 确认清单显示中，防止重复 change 覆盖清单导致勾选错位
 
 function formatSize(bytes) {
   if (bytes < 1024) return bytes + ' B';
@@ -185,13 +200,35 @@ function formatSize(bytes) {
   return (bytes / 1048576).toFixed(1) + ' MB';
 }
 
+// 同一文件被系统选择器重复返回（name+size+lastModified 全同）时只留一份，
+// 否则确认后会多出一份重复页；不同文件哪怕同名也保留
+function dedupeFiles(files) {
+  var seen = {}, out = [];
+  files.forEach(function (f) {
+    if (!f) return;
+    var key = (f.name || '') + '|' + (f.size || 0) + '|' + (f.lastModified || 0);
+    if (seen[key]) return;
+    seen[key] = true;
+    out.push(f);
+  });
+  return out;
+}
+
 function showFileConfirm(files, mode) {
+  if (fileConfirmShowing) return; // 清单已在显示，忽略重复触发，避免覆盖用户勾选
+  var deduped = dedupeFiles(files);
+  if (deduped.length < files.length) toast('已去掉重复选择的文件');
+  files = deduped;
+  if (!files.length) return;
+  fileConfirmShowing = true;
   pendingMergeFiles = files;
   pendingFileMode = mode;
   els['merge-title'].textContent = mode === 'open' ? '确认要打开的文件' : '确认要合并的文件';
-  els['merge-tip'].textContent = mode === 'open'
+  // iOS 多选有时会一次返回一串文件，数量写进提示里提醒逐个核对
+  var countWarn = files.length > 1 ? '系统返回了 ' + files.length + ' 个文件，请逐个核对。' : '';
+  els['merge-tip'].textContent = countWarn + (mode === 'open'
     ? '只勾选你真正想打开的，取消勾选的不会进来。多个文件会按下面的顺序合成一个文档打开。'
-    : '只勾选你真正想合并的，取消勾选的不会进来。合并顺序就是下面的顺序。';
+    : '只勾选你真正想合并的，取消勾选的不会进来。合并顺序就是下面的顺序。');
   var list = els['merge-list'];
   list.innerHTML = '';
   files.forEach(function (file, idx) {
@@ -222,8 +259,14 @@ function showFileConfirm(files, mode) {
 
 function mergeCheckedFiles() {
   var checks = els['merge-list'].querySelectorAll('input[type=checkbox]');
-  var chosen = [];
-  checks.forEach(function (c) { if (c.checked) chosen.push(pendingMergeFiles[Number(c.dataset.idx)]); });
+  var chosen = [], seenIdx = {};
+  checks.forEach(function (c) {
+    var idx = Number(c.dataset.idx);
+    if (!c.checked || seenIdx[idx]) return;
+    seenIdx[idx] = true;
+    var f = pendingMergeFiles[idx];
+    if (f) chosen.push(f);
+  });
   return chosen;
 }
 
@@ -248,6 +291,16 @@ function setAllMergeChecked(on) {
 }
 
 async function mergePdfFiles(files) {
+  if (fileOpBusy) return;
+  fileOpBusy = true;
+  try {
+    await mergePdfFilesInner(files);
+  } finally {
+    fileOpBusy = false;
+  }
+}
+
+async function mergePdfFilesInner(files) {
   setLoading(true, '正在合并…');
   var addedPages = 0, okFiles = 0, failed = [];
   var newPages = [];
@@ -280,24 +333,32 @@ els['btn-open-empty'].addEventListener('click', function () { els['file-input'].
 els['file-input'].addEventListener('change', function (e) {
   var files = Array.prototype.slice.call(e.target.files || []);
   e.target.value = '';
-  if (files.length) showFileConfirm(files, 'open');
+  if (files.length && !fileOpBusy) showFileConfirm(files, 'open');
 });
 els['btn-merge'].addEventListener('click', function () { els['merge-input'].click(); });
 els['merge-input'].addEventListener('change', function (e) {
   var files = Array.prototype.slice.call(e.target.files || []);
   e.target.value = '';
-  if (files.length) showFileConfirm(files, 'merge');
+  if (files.length && !fileOpBusy) showFileConfirm(files, 'merge');
 });
 els['btn-merge-all'].addEventListener('click', function () { setAllMergeChecked(true); });
 els['btn-merge-none'].addEventListener('click', function () { setAllMergeChecked(false); });
 els['btn-merge-cancel'].addEventListener('click', function () {
   pendingMergeFiles = [];
+  fileConfirmShowing = false;
+  els['merge-list'].innerHTML = '';
   els['merge-modal'].classList.add('hidden');
 });
 els['btn-merge-confirm'].addEventListener('click', function () {
+  // 防双击/重复触发：弹窗已关或正在处理文件时，后续点击一律忽略；
+  // 先禁用按钮并清空清单，第二下连勾选都读不到
+  if (fileOpBusy || els['merge-modal'].classList.contains('hidden')) return;
   var chosen = mergeCheckedFiles();
   var mode = pendingFileMode;
   pendingMergeFiles = [];
+  fileConfirmShowing = false;
+  els['merge-list'].innerHTML = '';
+  els['btn-merge-confirm'].disabled = true;
   els['merge-modal'].classList.add('hidden');
   if (!chosen.length) return;
   if (mode === 'open') openPdfFiles(chosen);
@@ -819,10 +880,15 @@ async function renderPage(anchor) {
   }
 
   // 上下模式：先拿齐每页宽高比再建盒子占位，滚动位置才稳
-  var aspects = await Promise.all(state.pages.map(function (spec) {
+  var pagesSnapshot = state.pages.slice();
+  var aspects = await Promise.all(pagesSnapshot.map(function (spec) {
     return pageAspect(spec).catch(function () { return 0.707; });
   }));
   if (token !== buildToken) return; // 构建期间又重建了，作废这一轮
+  // 追加前再清一次舞台：并发的另一轮若已追加过盒子，这里保证不叠加出重复页
+  if (pageObserver) { pageObserver.disconnect(); pageObserver = null; }
+  els['stage'].innerHTML = '';
+  pageViews = [];
   pageObserver = new IntersectionObserver(function (entries) {
     entries.forEach(function (en) {
       if (en.isIntersecting) {
@@ -831,7 +897,8 @@ async function renderPage(anchor) {
       }
     });
   }, { root: els['stage-wrap'], rootMargin: '700px 0px' });
-  state.pages.forEach(function (spec, idx) {
+  pagesSnapshot.forEach(function (spec, idx) {
+    if (token !== buildToken) return;
     var v = makePageBox(idx);
     sizePageBox(v, aspects[idx]);
     pageViews.push(v);
@@ -1850,10 +1917,17 @@ els['btn-pages'].addEventListener('click', function () {
   buildThumbs();
 });
 document.querySelectorAll('.modal-close').forEach(function (b) {
-  b.addEventListener('click', function () { $(b.dataset.close).classList.add('hidden'); });
+  b.addEventListener('click', function () {
+    $(b.dataset.close).classList.add('hidden');
+    if (b.dataset.close === 'merge-modal') { pendingMergeFiles = []; fileConfirmShowing = false; }
+  });
 });
 document.querySelectorAll('.modal').forEach(function (m) {
-  m.addEventListener('click', function (e) { if (e.target === m) m.classList.add('hidden'); });
+  m.addEventListener('click', function (e) {
+    if (e.target !== m) return;
+    m.classList.add('hidden');
+    if (m.id === 'merge-modal') { pendingMergeFiles = []; fileConfirmShowing = false; }
+  });
 });
 
 async function buildThumbs() {
