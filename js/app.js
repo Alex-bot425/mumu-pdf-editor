@@ -158,10 +158,11 @@ async function openPdfFiles(files) {
 async function openPdfFilesInner(files) {
   if (files.length === 1) { await openMain(files[0]); return; }
   setLoading(true, '正在打开…');
-  var allPages = [], okFiles = 0, failed = [], firstOkName = null;
+  var allPages = [], okFiles = 0, failed = [], firstOkName = null, pageCounts = [];
   for (var i = 0; i < files.length; i++) {
     try {
       var pages = await loadPdfFile(files[i]);
+      pageCounts.push(pages.length);
       allPages = allPages.concat(pages);
       if (!firstOkName) firstOkName = files[i].name;
       okFiles++;
@@ -184,7 +185,8 @@ async function openPdfFilesInner(files) {
     toast('已打开 ' + okFiles + ' 个文件（共 ' + allPages.length + ' 页）；' +
       failed.length + ' 个失败：' + failed[0], 6000);
   } else {
-    toast('已打开 ' + okFiles + ' 个文件，共 ' + allPages.length + ' 页');
+    toast('已打开 ' + okFiles + ' 个文件，共 ' + allPages.length + ' 页（' +
+      pageCounts.join(' + ') + ' 页）', 5000);
   }
 }
 
