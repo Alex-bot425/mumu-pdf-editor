@@ -2129,7 +2129,7 @@ async function buildThumbs(checkedSpecs) {
         '<div>第 ' + (idx + 1) + ' 页' + (spec.rotation ? ' · ' + spec.rotation + '°' : '') + '</div>' +
         '<div class="thumb-btns">' +
         '<button data-act="left" ' + (idx === 0 ? 'disabled' : '') + '>←</button>' +
-        '<button data-act="rotate">⟳</button>' +
+        '<button data-act="rotate" class="thumb-rotate">⟳</button>' +
         '<button data-act="del">🗑</button>' +
         '<button data-act="right" ' + (idx === state.pages.length - 1 ? 'disabled' : '') + '>→</button>' +
         '</div>';
